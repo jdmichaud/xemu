@@ -291,6 +291,7 @@ void pgraph_check_within_begin_end_block(PGRAPHState *pg);
 
 void *pfifo_thread(void *arg);
 void pfifo_kick(NV2AState *d);
+void nv2a_pb_trace_user_write(NV2AState *d, uint32_t reg, uint32_t val);
 
 void pgraph_renderer_register(const PGRAPHRenderer *renderer);
 

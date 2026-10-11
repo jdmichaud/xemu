@@ -89,6 +89,7 @@ void user_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
                      NV_PFIFO_CACHE1_PUSH1_CHID);
 
         if (channel_id == cur_channel_id) {
+            nv2a_pb_trace_user_write(d, addr & 0xFFFF, val);
             switch (addr & 0xFFFF) {
             case NV_USER_DMA_PUT:
                 d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUT] = val;

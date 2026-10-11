@@ -30,6 +30,61 @@ typedef struct RAMHTEntry {
 } RAMHTEntry;
 
 static void pfifo_run_pusher(NV2AState *d);
+
+/* Diagnostics (local lockstep branch): the last commands the pusher read and the guest's writes
+ * to the DMA registers, printed when the pusher finds GET out of range. */
+#define PB_TRACE 64
+static struct { uint32_t get, word, put, state; } pb_trace[PB_TRACE];
+static unsigned pb_trace_n;
+static struct { uint32_t reg, val, get, put; } pb_user[PB_TRACE];
+static unsigned pb_user_n;
+
+void nv2a_pb_trace_user_write(NV2AState *d, uint32_t reg, uint32_t val)
+{
+    unsigned k = pb_user_n++ % PB_TRACE;
+    pb_user[k].reg = reg;
+    pb_user[k].val = val;
+    pb_user[k].get = d->pfifo.regs[NV_PFIFO_CACHE1_DMA_GET];
+    pb_user[k].put = d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUT];
+}
+
+static void pb_trace_dump(NV2AState *d, uint32_t get, uint32_t put, const uint8_t *dma,
+                          hwaddr len, hwaddr inst)
+{
+    fprintf(stderr, "pusher: GET 0x%x out of range (PUT 0x%x, DMA len 0x%" HWADDR_PRIx
+            ", instance 0x%" HWADDR_PRIx ", subroutine 0x%x, dma_state 0x%x, jump shadow 0x%x"
+            ", rsvd shadow 0x%x)\n", get, put, len, inst,
+            d->pfifo.regs[NV_PFIFO_CACHE1_DMA_SUBROUTINE],
+            d->pfifo.regs[NV_PFIFO_CACHE1_DMA_STATE],
+            d->pfifo.regs[NV_PFIFO_CACHE1_DMA_GET_JMP_SHADOW],
+            d->pfifo.regs[NV_PFIFO_CACHE1_DMA_RSVD_SHADOW]);
+    fprintf(stderr, "pusher: last %u commands read (oldest first): get word put state\n", PB_TRACE);
+    for (unsigned i = 0; i < PB_TRACE; i++) {
+        unsigned k = (pb_trace_n + i) % PB_TRACE;
+        fprintf(stderr, "  %08x %08x %08x %08x\n", pb_trace[k].get, pb_trace[k].word,
+                pb_trace[k].put, pb_trace[k].state);
+    }
+    fprintf(stderr, "pusher: last %u guest writes to the DMA registers (reg 0x1xxxx: CACHE1, "
+            "else the channel's user area): reg val get put\n", PB_TRACE);
+    for (unsigned i = 0; i < PB_TRACE; i++) {
+        unsigned k = (pb_user_n + i) % PB_TRACE;
+        fprintf(stderr, "  %05x %08x %08x %08x\n", pb_user[k].reg, pb_user[k].val,
+                pb_user[k].get, pb_user[k].put);
+    }
+    fflush(stderr);
+    uint32_t last = pb_trace[(pb_trace_n + PB_TRACE - 1) % PB_TRACE].get & ~3u;
+    uint32_t from = last >= 0x100 ? last - 0x100 : 0;
+    uint32_t to = MIN((hwaddr)last + 0x40, len & ~(hwaddr)3);
+    fprintf(stderr, "pusher: words around the last command read (0x%x):\n", last);
+    for (uint32_t a = from; a < to; a += 4) {
+        if ((a - from) % 32 == 0) {
+            fprintf(stderr, "%s  %08x:", a == from ? "" : "\n", a);
+        }
+        fprintf(stderr, " %08x", ldl_le_p(dma + a));
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
 static uint32_t ramht_hash(NV2AState *d, uint32_t handle);
 static RAMHTEntry ramht_lookup(NV2AState *d, uint32_t handle);
 
@@ -70,6 +125,9 @@ void pfifo_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 
     qemu_mutex_lock(&d->pfifo.lock);
 
+    if (addr >= NV_PFIFO_CACHE1_PUSH1 && addr <= NV_PFIFO_CACHE1_DMA_SUBROUTINE) {
+        nv2a_pb_trace_user_write(d, 0x10000 | addr, val);
+    }
     switch (addr) {
     case NV_PFIFO_INTR_0:
         d->pfifo.pending_interrupts &= ~val;
@@ -290,12 +348,19 @@ static void pfifo_run_pusher(NV2AState *d)
 
     hwaddr dma_len;
     uint8_t *dma = nv_dma_map(d, dma_instance, &dma_len);
+    /* lockstep branch: past the end of RAM is out of range too (D3D's push buffer object has
+     * the limit 0x07FFAFFF, larger than a 64 MB machine's RAM; the pusher would read host memory) */
+    hwaddr ram_left = memory_region_size(d->vram) - (dma - d->vram_ptr);
+    if (dma_len > ram_left) {
+        dma_len = ram_left;
+    }
 
     while (!pfifo_pusher_should_stall(d)) {
         uint32_t dma_get_v = *dma_get;
         uint32_t dma_put_v = *dma_put;
         if (dma_get_v == dma_put_v) break;
         if (dma_get_v >= dma_len) {
+            pb_trace_dump(d, dma_get_v, dma_put_v, dma, dma_len, dma_instance);
             assert(!"Dma value is out of range in PFIFO pusher");
             SET_MASK(*dma_state, NV_PFIFO_CACHE1_DMA_STATE_ERROR,
                      NV_PFIFO_CACHE1_DMA_STATE_ERROR_PROTECTION);
@@ -308,6 +373,13 @@ static void pfifo_run_pusher(NV2AState *d)
 
         uint32_t *word_ptr = (uint32_t*)(dma + dma_get_v);
         uint32_t word = ldl_le_p(word_ptr);
+        {
+            unsigned k = pb_trace_n++ % PB_TRACE;
+            pb_trace[k].get = dma_get_v;
+            pb_trace[k].word = word;
+            pb_trace[k].put = dma_put_v;
+            pb_trace[k].state = *dma_state;
+        }
         dma_get_v += 4;
 
         uint32_t method_type =
