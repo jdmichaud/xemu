@@ -393,6 +393,15 @@ static void mcpx_apu_set_frames(Object *obj, Visitor *v, const char *name, void 
     qemu_mutex_unlock(&d->lock);
 }
 
+/* Read only, always true: this APU renders granted frames while the debugger holds the guest
+ * (see mcpx_apu_vm_state_change), so a harness may grant them with the guest stopped. */
+static void mcpx_apu_get_frames_while_stopped(Object *obj, Visitor *v, const char *name,
+                                              void *opaque, Error **errp)
+{
+    bool value = true;
+    visit_type_bool(v, name, &value, errp);
+}
+
 static void mcpx_apu_get_frames_done(Object *obj, Visitor *v, const char *name, void *opaque,
                                      Error **errp)
 {
@@ -766,6 +775,8 @@ static void mcpx_apu_class_init(ObjectClass *klass, const void *data)
                               mcpx_apu_set_frames, NULL, NULL);
     object_class_property_add(klass, "frames-done", "uint64", mcpx_apu_get_frames_done,
                               NULL, NULL, NULL);
+    object_class_property_add(klass, "frames-while-stopped", "bool",
+                              mcpx_apu_get_frames_while_stopped, NULL, NULL, NULL);
 }
 
 static const TypeInfo mcpx_apu_info = {
