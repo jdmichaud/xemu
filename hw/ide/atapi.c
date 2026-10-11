@@ -345,11 +345,14 @@ static void ide_atapi_cmd_check_status(IDEState *s)
 }
 /* ATAPI DMA support */
 
+bool ide_sync_io(void);   /* core.c: XEMU_SYNC_IDE=1 */
+
 static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
 {
     IDEState *s = opaque;
     int data_offset, n;
 
+again:
     if (ret < 0) {
         if (ide_handle_rw_error(s, -ret, ide_dma_cmd_to_retry(s->dma_cmd))) {
             if (s->bus->error_status) {
@@ -404,6 +407,16 @@ static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
     trace_ide_atapi_cmd_read_dma_cb_aio(s, s->lba, n);
     qemu_iovec_init_buf(&s->bus->dma->qiov, s->io_buffer + data_offset,
                         n * ATAPI_SECTOR_SIZE);
+
+    if (ide_sync_io()) {
+        s->bus->dma->aiocb = NULL;
+        ret = blk_preadv(s->blk, ((int64_t)s->lba << 2) << BDRV_SECTOR_BITS,
+                         n * ATAPI_SECTOR_SIZE, &s->bus->dma->qiov, 0);
+        if (ret > 0) {
+            ret = 0;
+        }
+        goto again;
+    }
 
     s->bus->dma->aiocb = ide_buffered_readv(s, (int64_t)s->lba << 2,
                                             &s->bus->dma->qiov, n * 4,

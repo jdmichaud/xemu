@@ -884,6 +884,18 @@ int ide_handle_rw_error(IDEState *s, int error, int op)
     return action != BLOCK_ERROR_ACTION_IGNORE;
 }
 
+/* XEMU_SYNC_IDE=1: disk DMA completes within the command (zero guest time), so when data
+ * arrives no longer depends on the host (for deterministic, debugger-driven runs). */
+bool ide_sync_io(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("XEMU_SYNC_IDE");
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
 static void ide_dma_cb(void *opaque, int ret)
 {
     IDEState *s = opaque;
@@ -893,6 +905,7 @@ static void ide_dma_cb(void *opaque, int ret)
     bool stay_active = false;
     int32_t prep_size = 0;
 
+again:
     if (ret == -EINVAL) {
         ide_dma_error(s);
         return;
@@ -966,6 +979,24 @@ static void ide_dma_cb(void *opaque, int ret)
     }
 
     offset = sector_num << BDRV_SECTOR_BITS;
+    if (ide_sync_io() && (s->dma_cmd == IDE_DMA_READ || s->dma_cmd == IDE_DMA_WRITE)) {
+        uint8_t *buf = g_malloc(s->sg.size);
+        s->bus->dma->aiocb = NULL;
+        if (s->dma_cmd == IDE_DMA_READ) {
+            ret = blk_pread(s->blk, offset, s->sg.size, buf, 0);
+            if (ret >= 0) {
+                dma_buf_read(buf, s->sg.size, NULL, &s->sg, MEMTXATTRS_UNSPECIFIED);
+            }
+        } else {
+            dma_buf_write(buf, s->sg.size, NULL, &s->sg, MEMTXATTRS_UNSPECIFIED);
+            ret = blk_pwrite(s->blk, offset, s->sg.size, buf, 0);
+        }
+        g_free(buf);
+        if (ret > 0) {
+            ret = 0;
+        }
+        goto again;
+    }
     switch (s->dma_cmd) {
     case IDE_DMA_READ:
         s->bus->dma->aiocb = dma_blk_read(s->blk, &s->sg, offset,
