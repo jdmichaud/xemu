@@ -21,6 +21,7 @@
 
 #include "hw/xbox/nv2a/nv2a_int.h"
 #include "qemu/main-loop.h"
+#include "qapi/visitor.h"
 
 void nv2a_update_irq(NV2AState *d)
 {
@@ -200,16 +201,87 @@ int nv2a_get_screen_off(void)
     return g_nv2a->vga.sr[VGA_SEQ_CLOCK_MODE] & VGA_SR01_SCREEN_OFF;
 }
 
+static void nv2a_raise_vblank(NV2AState *d)
+{
+    d->pcrtc.pending_interrupts |= NV_PCRTC_INTR_0_VBLANK;
+    d->pcrtc.raster = 0;
+
+    nv2a_update_irq(d);
+}
+
 static void nv2a_vga_gfx_update(void *opaque)
 {
     VGACommonState *vga = opaque;
     vga->hw_ops->gfx_update(vga);
 
     NV2AState *d = container_of(vga, NV2AState, vga);
-    d->pcrtc.pending_interrupts |= NV_PCRTC_INTR_0_VBLANK;
-    d->pcrtc.raster = 0;
+    if (qatomic_read(&d->vblank_lockstep)) {
+        return;
+    }
+    nv2a_raise_vblank(d);
+}
 
-    nv2a_update_irq(d);
+static void nv2a_get_vblank_lockstep(Object *obj, Visitor *v, const char *name, void *opaque,
+                                     Error **errp)
+{
+    NV2AState *d = NV2A_DEVICE(obj);
+    bool value = qatomic_read(&d->vblank_lockstep);
+    visit_type_bool(v, name, &value, errp);
+}
+
+static void nv2a_set_vblank_lockstep(Object *obj, Visitor *v, const char *name, void *opaque,
+                                     Error **errp)
+{
+    NV2AState *d = NV2A_DEVICE(obj);
+    bool value;
+    if (visit_type_bool(v, name, &value, errp)) {
+        qatomic_set(&d->vblank_lockstep, value);
+    }
+}
+
+/* Read only, for a lockstep harness: bit 0 the FIFO waits for a flip (released by the guest's
+ * vblank handler), bit 1 for the guest to handle a PGRAPH interrupt, bit 2 for a context switch;
+ * bit 3 the push buffer has commands left (DMA GET != PUT). */
+static void nv2a_get_fifo_state(Object *obj, Visitor *v, const char *name, void *opaque,
+                                Error **errp)
+{
+    NV2AState *d = NV2A_DEVICE(obj);
+    uint64_t value = 0;
+    qemu_mutex_lock(&d->pfifo.lock);
+    if (qatomic_read(&d->pgraph.waiting_for_flip)) {
+        value |= 1;
+    }
+    if (qatomic_read(&d->pgraph.waiting_for_nop)) {
+        value |= 2;
+    }
+    if (qatomic_read(&d->pgraph.waiting_for_context_switch)) {
+        value |= 4;
+    }
+    if (d->pfifo.regs[NV_PFIFO_CACHE1_DMA_GET] != d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUT]) {
+        value |= 8;
+    }
+    qemu_mutex_unlock(&d->pfifo.lock);
+    visit_type_uint64(v, name, &value, errp);
+}
+
+/* Reading gives the vblanks raised through the property; writing raises one now. */
+static void nv2a_get_vblank(Object *obj, Visitor *v, const char *name, void *opaque,
+                            Error **errp)
+{
+    NV2AState *d = NV2A_DEVICE(obj);
+    uint64_t value = d->vblanks_raised;
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void nv2a_set_vblank(Object *obj, Visitor *v, const char *name, void *opaque,
+                            Error **errp)
+{
+    NV2AState *d = NV2A_DEVICE(obj);
+    uint64_t value;
+    if (visit_type_uint64(v, name, &value, errp)) {
+        d->vblanks_raised++;
+        nv2a_raise_vblank(d);
+    }
 }
 
 static void nv2a_init_memory(NV2AState *d, MemoryRegion *ram)
@@ -601,6 +673,13 @@ static void nv2a_class_init(ObjectClass *klass, const void *data)
 
     dc->desc = "GeForce NV2A Integrated Graphics";
     dc->vmsd = &vmstate_nv2a;
+
+    object_class_property_add(klass, "vblank-lockstep", "bool", nv2a_get_vblank_lockstep,
+                              nv2a_set_vblank_lockstep, NULL, NULL);
+    object_class_property_add(klass, "vblank", "uint64", nv2a_get_vblank, nv2a_set_vblank,
+                              NULL, NULL);
+    object_class_property_add(klass, "fifo-state", "uint64", nv2a_get_fifo_state, NULL,
+                              NULL, NULL);
 }
 
 static const TypeInfo nv2a_info = {

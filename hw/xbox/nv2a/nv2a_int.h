@@ -79,6 +79,11 @@ typedef struct NV2AState {
     GraphicHwOps hw_ops;
     QEMUTimer *vblank_timer;
 
+    /* Lockstep (driven by a debugger harness): the guest's vblank interrupt is raised only
+     * through the "vblank" property, not on host time; the screen is still updated. */
+    bool vblank_lockstep;
+    uint64_t vblanks_raised;
+
     MemoryRegion *vram;
     MemoryRegion vram_pci;
     uint8_t *vram_ptr;
