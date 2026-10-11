@@ -93,6 +93,9 @@ typedef struct MCPXAPUState {
     /* Set while the vCPU thread runs a guest VP method holding d->lock (lockstep only): the
      * method's own voice locking then must not take d->lock again. */
     bool fe_lock_held;
+    /* Lockstep: the VM was stopped by the debugger without pausing the APU (granted frames run
+     * while the debugger holds the guest); its resume then has nothing to resume. */
+    bool debug_stop_unpaused;
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;

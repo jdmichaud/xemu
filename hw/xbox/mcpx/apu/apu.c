@@ -320,6 +320,17 @@ static void *mcpx_apu_frame_thread(void *arg)
                 continue;
             }
             se_frame(d);
+            if (d->set_irq) {
+                /* The frame's interrupts are raised before it counts as done: a harness that
+                 * resumes the guest once its frames are done must find them pending, not have
+                 * them arrive at a host-dependent point of the guest's run. */
+                qemu_mutex_unlock(&d->lock);
+                bql_lock();
+                update_irq(d);
+                bql_unlock();
+                qemu_mutex_lock(&d->lock);
+                d->set_irq = false;
+            }
             if (d->lockstep_frames) {
                 d->lockstep_frames--;
             }
@@ -446,6 +457,20 @@ static void mcpx_apu_vm_state_change(void *opaque, bool running, RunState state)
 {
     MCPXAPUState *d = opaque;
 
+    if (!running && state == RUN_STATE_DEBUG && qatomic_read(&d->lockstep)) {
+        /* Lockstep: a debugger stop does not pause the APU. The harness grants frames while it
+         * holds the guest, so that rendering them takes no guest time; with no frame granted the
+         * frame thread does nothing. (A snapshot is saved or loaded from a running VM, whose stop
+         * for it pauses the APU as below.) */
+        d->debug_stop_unpaused = true;
+        return;
+    }
+    if (running && d->debug_stop_unpaused) {
+        d->debug_stop_unpaused = false;
+        return;
+    }
+    d->debug_stop_unpaused = false;
+
     if (!running) {
         bql_unlock();
         qemu_mutex_lock(&d->lock);
@@ -471,10 +496,31 @@ static void mcpx_apu_vm_state_change(void *opaque, bool running, RunState state)
     }
 }
 
+/* A snapshot saved while the debugger holds the guest in lockstep (the APU then is not paused,
+ * see mcpx_apu_vm_state_change) takes the DSPs' state as it is between frames. */
+static int mcpx_apu_pre_save(void *opaque)
+{
+    MCPXAPUState *d = opaque;
+    if (d->debug_stop_unpaused) {
+        qemu_mutex_lock(&d->lock);
+        if (d->gp.dsp) {
+            dsp_sync_to_vm(d->gp.dsp);
+        }
+        if (d->ep.dsp) {
+            dsp_sync_to_vm(d->ep.dsp);
+        }
+        qemu_mutex_unlock(&d->lock);
+    }
+    return 0;
+}
+
 static int mcpx_apu_pre_load(void *opaque)
 {
     MCPXAPUState *d = opaque;
     qemu_mutex_lock(&d->lock);
+    /* Loaded while the debugger held the guest: the VM start that follows syncs the DSPs from
+     * the loaded state, as after a load from a running VM. */
+    d->debug_stop_unpaused = false;
     mcpx_apu_reset_locked(d);
     d->lockstep_frames = 0;    /* no granted frame survives into the loaded state */
     qemu_mutex_unlock(&d->lock);
@@ -669,6 +715,7 @@ static const VMStateDescription vmstate_mcpx_apu = {
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_load = mcpx_apu_pre_load,
+    .pre_save = mcpx_apu_pre_save,
     .fields = (VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, MCPXAPUState),
         VMSTATE_STRUCT_POINTER(gp.dsp, MCPXAPUState, vmstate_vp_dsp_state,
