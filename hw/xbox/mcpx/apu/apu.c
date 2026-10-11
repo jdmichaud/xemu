@@ -20,6 +20,7 @@
  */
 
 #include "apu_int.h"
+#include "qapi/visitor.h"
 
 MCPXAPUState *g_state; // Used via debug handlers
 
@@ -254,6 +255,16 @@ static void se_frame(MCPXAPUState *d)
     mcpx_debug_end_frame();
 }
 
+static bool mcpx_apu_any_voice_locked(MCPXAPUState *d)
+{
+    for (int i = 0; i < ARRAY_SIZE(d->vp.voice_locked); i++) {
+        if (d->vp.voice_locked[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
@@ -295,11 +306,90 @@ static void *mcpx_apu_frame_thread(void *arg)
             continue;
         }
 
+        if (d->lockstep) {
+            /* A granted frame runs whole: a pause requested while d->lock was released above
+             * is handled first (se_frame would skip the voices but still count the frame), and
+             * a frame starts only when the guest holds no voice lock, so that its voices are
+             * never waited for inside se_frame, where a pause would skip them too. The guest
+             * cannot lock a voice meanwhile: its VP methods take d->lock in lockstep. */
+            if (d->pause_requested) {
+                continue;
+            }
+            if (d->lockstep_frames == 0 || mcpx_apu_any_voice_locked(d)) {
+                qemu_cond_timedwait(&d->cond, &d->lock, d->lockstep_frames ? 1 : 5);
+                continue;
+            }
+            se_frame(d);
+            if (d->lockstep_frames) {
+                d->lockstep_frames--;
+            }
+            d->frames_done++;
+            continue;
+        }
+
         throttle(d);
         se_frame(d);
     }
     qemu_mutex_unlock(&d->lock);
     return NULL;
+}
+
+static void mcpx_apu_get_lockstep(Object *obj, Visitor *v, const char *name, void *opaque,
+                                  Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    bool value = d->lockstep;
+    visit_type_bool(v, name, &value, errp);
+}
+
+static void mcpx_apu_set_lockstep(Object *obj, Visitor *v, const char *name, void *opaque,
+                                  Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    bool value;
+    if (!visit_type_bool(v, name, &value, errp)) {
+        return;
+    }
+    qemu_mutex_lock(&d->lock);
+    d->lockstep = value;
+    d->lockstep_frames = 0;
+    qemu_cond_signal(&d->cond);
+    qemu_mutex_unlock(&d->lock);
+}
+
+/* Reading gives the frames still to process; writing adds frames to process. */
+static void mcpx_apu_get_frames(Object *obj, Visitor *v, const char *name, void *opaque,
+                                Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    qemu_mutex_lock(&d->lock);
+    uint64_t value = d->lockstep_frames;
+    qemu_mutex_unlock(&d->lock);
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void mcpx_apu_set_frames(Object *obj, Visitor *v, const char *name, void *opaque,
+                                Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    uint64_t value;
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    qemu_mutex_lock(&d->lock);
+    d->lockstep_frames += value;
+    qemu_cond_signal(&d->cond);
+    qemu_mutex_unlock(&d->lock);
+}
+
+static void mcpx_apu_get_frames_done(Object *obj, Visitor *v, const char *name, void *opaque,
+                                     Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    qemu_mutex_lock(&d->lock);
+    uint64_t value = d->frames_done;
+    qemu_mutex_unlock(&d->lock);
+    visit_type_uint64(v, name, &value, errp);
 }
 
 static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
@@ -327,6 +417,9 @@ static void mcpx_apu_reset_locked(MCPXAPUState *d)
     dsp_invalidate_opcache(d->gp.dsp);
     dsp_invalidate_opcache(d->ep.dsp);
     d->set_irq = false;
+    /* The frame counter (read by the guest as XGSCNT) restarts: before a snapshot load it is
+     * otherwise left at whatever the previous run reached (see vmstate_mcpx_apu_frame_counter). */
+    d->ep_frame_div = 0;
 }
 
 static void mcpx_apu_reset_hold(Object *obj, ResetType type)
@@ -337,7 +430,11 @@ static void mcpx_apu_reset_hold(Object *obj, ResetType type)
     qemu_mutex_lock(&d->lock);
     mcpx_apu_wait_for_idle(d);
     mcpx_apu_reset_locked(d);
-    mcpx_apu_resume(d);
+    /* Stay paused if the VM is stopped (a reset inside loadvm): the VM start resumes the APU
+     * after syncing its DSP state, and no frame may run on the state from before the load. */
+    if (runstate_is_running()) {
+        mcpx_apu_resume(d);
+    }
     qemu_mutex_unlock(&d->lock);
     bql_lock();
 }
@@ -379,6 +476,7 @@ static int mcpx_apu_pre_load(void *opaque)
     MCPXAPUState *d = opaque;
     qemu_mutex_lock(&d->lock);
     mcpx_apu_reset_locked(d);
+    d->lockstep_frames = 0;    /* no granted frame survives into the loaded state */
     qemu_mutex_unlock(&d->lock);
     return 0;
 }
@@ -547,6 +645,25 @@ const VMStateDescription vmstate_vp_ssl_data = {
     }
 };
 
+/* Saved with the lockstep harness only, so that snapshots made without it still load in an
+ * unchanged xemu; without it the counter restarts at 0 on load (mcpx_apu_pre_load). */
+static bool mcpx_apu_frame_counter_needed(void *opaque)
+{
+    MCPXAPUState *d = opaque;
+    return d->lockstep;
+}
+
+static const VMStateDescription vmstate_mcpx_apu_frame_counter = {
+    .name = "mcpx-apu/frame-counter",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mcpx_apu_frame_counter_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(ep_frame_div, MCPXAPUState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_mcpx_apu = {
     .name = "mcpx-apu",
     .version_id = 1,
@@ -572,6 +689,10 @@ static const VMStateDescription vmstate_mcpx_apu = {
         VMSTATE_UINT64_ARRAY(vp.voice_locked, MCPXAPUState, 4),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_mcpx_apu_frame_counter,
+        NULL
+    },
 };
 
 static void mcpx_apu_class_init(ObjectClass *klass, const void *data)
@@ -591,6 +712,13 @@ static void mcpx_apu_class_init(ObjectClass *klass, const void *data)
 
     dc->desc = "MCPX Audio Processing Unit";
     dc->vmsd = &vmstate_mcpx_apu;
+
+    object_class_property_add(klass, "lockstep", "bool", mcpx_apu_get_lockstep,
+                              mcpx_apu_set_lockstep, NULL, NULL);
+    object_class_property_add(klass, "frames", "uint64", mcpx_apu_get_frames,
+                              mcpx_apu_set_frames, NULL, NULL);
+    object_class_property_add(klass, "frames-done", "uint64", mcpx_apu_get_frames_done,
+                              NULL, NULL, NULL);
 }
 
 static const TypeInfo mcpx_apu_info = {

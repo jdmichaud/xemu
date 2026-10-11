@@ -85,6 +85,15 @@ typedef struct MCPXAPUState {
     bool pause_requested;
     bool is_idle;
 
+    /* Lockstep (driven by a debugger harness): no real-time pacing; a frame is processed only
+     * while the budget, raised through the "frames" property, is not exhausted. */
+    bool lockstep;
+    uint64_t lockstep_frames;
+    uint64_t frames_done;
+    /* Set while the vCPU thread runs a guest VP method holding d->lock (lockstep only): the
+     * method's own voice locking then must not take d->lock again. */
+    bool fe_lock_held;
+
     MemoryRegion *ram;
     uint8_t *ram_ptr;
     MemoryRegion mmio;

@@ -134,7 +134,10 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
-    qemu_mutex_lock(&d->lock);
+    bool held = d->fe_lock_held;   /* vp_write holds d->lock already (lockstep) */
+    if (!held) {
+        qemu_mutex_lock(&d->lock);
+    }
 
     uint64_t mask = 1LL << (v % 64);
     if (lock) {
@@ -144,7 +147,9 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
     }
 
     qemu_cond_signal(&d->cond);
-    qemu_mutex_unlock(&d->lock);
+    if (!held) {
+        qemu_mutex_unlock(&d->lock);
+    }
 }
 
 static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
@@ -645,7 +650,17 @@ static void vp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV1BA0_PIO_SET_SUBMIX_HEADROOM ...
          NV1BA0_PIO_SET_SUBMIX_HEADROOM+4*(NUM_MIXBINS-1):
         /* TODO: these should instead be queueing up fe commands */
-        fe_method(d, addr, val);
+        if (qatomic_read(&d->lockstep)) {
+            /* Lockstep: a method runs between frames, never during one, so that what the
+             * frame's voice workers read and write back is the same in every run. */
+            qemu_mutex_lock(&d->lock);
+            d->fe_lock_held = true;
+            fe_method(d, addr, val);
+            d->fe_lock_held = false;
+            qemu_mutex_unlock(&d->lock);
+        } else {
+            fe_method(d, addr, val);
+        }
         break;
 
     case NV1BA0_PIO_GET_VOICE_POSITION:
@@ -1877,5 +1892,8 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
     for (int v = 0; v < ARRAY_SIZE(d->vp.filters); v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
+        /* Also before a snapshot load: the resampler's buffered input decides how far the
+         * voice's buffer offset advances, which the guest reads. */
+        voice_reset_filters(d, v);
     }
 }
