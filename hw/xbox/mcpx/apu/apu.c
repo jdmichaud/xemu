@@ -333,10 +333,11 @@ static void *mcpx_apu_frame_thread(void *arg)
             }
             d->waits_for_guest = false;
             se_frame(d);
-            if (d->set_irq) {
-                /* The frame's interrupts are raised before it counts as done: a harness that
-                 * resumes the guest once its frames are done must find them pending, not have
-                 * them arrive at a host-dependent point of the guest's run. */
+            if (stopped_mode && d->set_irq) {
+                /* stopped-frames: the frame's interrupts are raised before it counts as done: a
+                 * harness that resumes the guest once its frames are done must find them
+                 * pending, not have them arrive at a host-dependent point of the guest's run.
+                 * (Without stopped-frames the next pass of this loop raises them, as before.) */
                 qemu_mutex_unlock(&d->lock);
                 bql_lock();
                 update_irq(d);
@@ -510,11 +511,15 @@ static void mcpx_apu_vm_state_change(void *opaque, bool running, RunState state)
         qatomic_read(&d->stopped_frames)) {
         /* stopped-frames: a debugger stop does not pause the APU, it lets it run: the harness
          * grants frames while it holds the guest, so that rendering them takes no guest time,
-         * and nothing of the APU runs while the guest runs. (A snapshot is saved or loaded from
-         * a running VM, whose stop for it pauses the APU as below.) */
+         * and nothing of the APU runs while the guest runs. (A snapshot saved or loaded from a
+         * running VM pauses the APU as below; one loaded while the guest is held, see
+         * mcpx_apu_post_load.) */
         bql_unlock();
         qemu_mutex_lock(&d->lock);
         d->debug_stop_unpaused = true;
+        /* what a granted frame waited for may be done now: the frame thread looks again before
+         * the harness can read a stale waits-for-guest (it asks only after this stop) */
+        d->waits_for_guest = false;
         qemu_cond_signal(&d->cond);
         qemu_mutex_unlock(&d->lock);
         bql_lock();
@@ -524,6 +529,7 @@ static void mcpx_apu_vm_state_change(void *opaque, bool running, RunState state)
         bql_unlock();
         qemu_mutex_lock(&d->lock);
         d->debug_stop_unpaused = false;
+        d->waits_for_guest = false;
         qemu_mutex_unlock(&d->lock);
         bql_lock();
         return;
@@ -577,11 +583,38 @@ static int mcpx_apu_pre_load(void *opaque)
 {
     MCPXAPUState *d = opaque;
     qemu_mutex_lock(&d->lock);
-    /* Loaded while the debugger held the guest: the VM start that follows syncs the DSPs from
-     * the loaded state, as after a load from a running VM. */
+    /* The frame thread stays inert until the load is done (see mcpx_apu_post_load). */
     d->debug_stop_unpaused = false;
+    d->waits_for_guest = false;
     mcpx_apu_reset_locked(d);
     d->lockstep_frames = 0;    /* no granted frame survives into the loaded state */
+    qemu_mutex_unlock(&d->lock);
+    return 0;
+}
+
+/* stopped-frames: a snapshot loaded while the VM was already stopped (the debugger holds the
+ * guest: a breakpoint stop, DEBUG, or an interrupt stop, PAUSED) is followed by no VM start, and
+ * the harness may grant frames before the guest runs again (a parked snapshot saved at its frame
+ * start): the APU takes the loaded state now, as the VM start would (its DSPs synced from it), and
+ * renders granted frames as after a debugger stop. A load from a running VM is made in the
+ * RESTORE_VM state; the VM start that follows resumes the APU as usual. */
+static int mcpx_apu_post_load(void *opaque, int version_id)
+{
+    MCPXAPUState *d = opaque;
+
+    if (!qatomic_read(&d->lockstep) || !qatomic_read(&d->stopped_frames) ||
+        !(runstate_check(RUN_STATE_DEBUG) || runstate_check(RUN_STATE_PAUSED))) {
+        return 0;
+    }
+    qemu_mutex_lock(&d->lock);
+    if (d->gp.dsp) {
+        dsp_sync_from_vm(d->gp.dsp);
+    }
+    if (d->ep.dsp) {
+        dsp_sync_from_vm(d->ep.dsp);
+    }
+    d->debug_stop_unpaused = true;
+    mcpx_apu_resume(d);
     qemu_mutex_unlock(&d->lock);
     return 0;
 }
@@ -774,6 +807,7 @@ static const VMStateDescription vmstate_mcpx_apu = {
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_load = mcpx_apu_pre_load,
+    .post_load = mcpx_apu_post_load,
     .pre_save = mcpx_apu_pre_save,
     .fields = (VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, MCPXAPUState),
