@@ -96,6 +96,11 @@ typedef struct MCPXAPUState {
     /* Lockstep: the VM was stopped by the debugger without pausing the APU (granted frames run
      * while the debugger holds the guest); its resume then has nothing to resume. */
     bool debug_stop_unpaused;
+    /* Lockstep, set by the harness: granted frames render only while the debugger holds the
+     * guest (debug_stop_unpaused), nothing of the APU's own runs while the guest runs. */
+    bool stopped_frames;
+    /* stopped-frames: a granted frame waits for the guest's interrupt handler or voice unlock */
+    bool waits_for_guest;
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;

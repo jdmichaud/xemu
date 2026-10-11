@@ -278,6 +278,14 @@ static void *mcpx_apu_frame_thread(void *arg)
             continue;
         }
 
+        bool stopped_mode = d->lockstep && d->stopped_frames;
+        if (stopped_mode && !d->debug_stop_unpaused) {
+            /* stopped-frames: nothing runs while the guest runs, not even the interrupt update
+             * below; the guest's own APU accesses still run in its thread. */
+            qemu_cond_timedwait(&d->cond, &d->lock, 5);
+            continue;
+        }
+
         int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
                                 NV_PAPU_SECTL_XCNTMODE);
         uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
@@ -302,6 +310,8 @@ static void *mcpx_apu_frame_thread(void *arg)
         if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF ||
             (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) ||
             (fectl & NV_PAPU_FECTL_FEMETHMODE_HALTED)) {
+            /* a granted frame waits for the guest (its interrupt handler) */
+            d->waits_for_guest = stopped_mode && d->lockstep_frames > 0;
             qemu_cond_timedwait(&d->cond, &d->lock, 5);
             continue;
         }
@@ -316,9 +326,12 @@ static void *mcpx_apu_frame_thread(void *arg)
                 continue;
             }
             if (d->lockstep_frames == 0 || mcpx_apu_any_voice_locked(d)) {
+                /* a granted frame waits for the guest to unlock a voice */
+                d->waits_for_guest = stopped_mode && d->lockstep_frames > 0;
                 qemu_cond_timedwait(&d->cond, &d->lock, d->lockstep_frames ? 1 : 5);
                 continue;
             }
+            d->waits_for_guest = false;
             se_frame(d);
             if (d->set_irq) {
                 /* The frame's interrupts are raised before it counts as done: a harness that
@@ -393,12 +406,39 @@ static void mcpx_apu_set_frames(Object *obj, Visitor *v, const char *name, void 
     qemu_mutex_unlock(&d->lock);
 }
 
-/* Read only, always true: this APU renders granted frames while the debugger holds the guest
- * (see mcpx_apu_vm_state_change), so a harness may grant them with the guest stopped. */
-static void mcpx_apu_get_frames_while_stopped(Object *obj, Visitor *v, const char *name,
-                                              void *opaque, Error **errp)
+/* stopped-frames (lockstep): granted frames render only while the debugger holds the guest, and
+ * nothing of the APU's own runs while the guest runs (see mcpx_apu_vm_state_change). */
+static void mcpx_apu_get_stopped_frames(Object *obj, Visitor *v, const char *name,
+                                        void *opaque, Error **errp)
 {
-    bool value = true;
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    bool value = qatomic_read(&d->stopped_frames);
+    visit_type_bool(v, name, &value, errp);
+}
+
+static void mcpx_apu_set_stopped_frames(Object *obj, Visitor *v, const char *name,
+                                        void *opaque, Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    bool value;
+    if (visit_type_bool(v, name, &value, errp)) {
+        qemu_mutex_lock(&d->lock);
+        qatomic_set(&d->stopped_frames, value);
+        qemu_cond_signal(&d->cond);
+        qemu_mutex_unlock(&d->lock);
+    }
+}
+
+/* Read only: a granted frame waits for the guest (the front end trapped a method, which the
+ * guest's interrupt handler must handle, or a voice is locked); the frame thread is between
+ * frames. */
+static void mcpx_apu_get_waits_for_guest(Object *obj, Visitor *v, const char *name,
+                                         void *opaque, Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    qemu_mutex_lock(&d->lock);
+    bool value = d->waits_for_guest && d->lockstep_frames > 0;
+    qemu_mutex_unlock(&d->lock);
     visit_type_bool(v, name, &value, errp);
 }
 
@@ -466,16 +506,26 @@ static void mcpx_apu_vm_state_change(void *opaque, bool running, RunState state)
 {
     MCPXAPUState *d = opaque;
 
-    if (!running && state == RUN_STATE_DEBUG && qatomic_read(&d->lockstep)) {
-        /* Lockstep: a debugger stop does not pause the APU. The harness grants frames while it
-         * holds the guest, so that rendering them takes no guest time; with no frame granted the
-         * frame thread does nothing. (A snapshot is saved or loaded from a running VM, whose stop
-         * for it pauses the APU as below.) */
+    if (!running && state == RUN_STATE_DEBUG && qatomic_read(&d->lockstep) &&
+        qatomic_read(&d->stopped_frames)) {
+        /* stopped-frames: a debugger stop does not pause the APU, it lets it run: the harness
+         * grants frames while it holds the guest, so that rendering them takes no guest time,
+         * and nothing of the APU runs while the guest runs. (A snapshot is saved or loaded from
+         * a running VM, whose stop for it pauses the APU as below.) */
+        bql_unlock();
+        qemu_mutex_lock(&d->lock);
         d->debug_stop_unpaused = true;
+        qemu_cond_signal(&d->cond);
+        qemu_mutex_unlock(&d->lock);
+        bql_lock();
         return;
     }
     if (running && d->debug_stop_unpaused) {
+        bql_unlock();
+        qemu_mutex_lock(&d->lock);
         d->debug_stop_unpaused = false;
+        qemu_mutex_unlock(&d->lock);
+        bql_lock();
         return;
     }
     d->debug_stop_unpaused = false;
@@ -775,8 +825,10 @@ static void mcpx_apu_class_init(ObjectClass *klass, const void *data)
                               mcpx_apu_set_frames, NULL, NULL);
     object_class_property_add(klass, "frames-done", "uint64", mcpx_apu_get_frames_done,
                               NULL, NULL, NULL);
-    object_class_property_add(klass, "frames-while-stopped", "bool",
-                              mcpx_apu_get_frames_while_stopped, NULL, NULL, NULL);
+    object_class_property_add(klass, "stopped-frames", "bool", mcpx_apu_get_stopped_frames,
+                              mcpx_apu_set_stopped_frames, NULL, NULL);
+    object_class_property_add(klass, "waits-for-guest", "bool", mcpx_apu_get_waits_for_guest,
+                              NULL, NULL, NULL);
 }
 
 static const TypeInfo mcpx_apu_info = {
