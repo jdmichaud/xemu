@@ -272,9 +272,9 @@ static void nv2a_get_fifo_state(Object *obj, Visitor *v, const char *name, void 
  * pusher has marked it done (CACHE1 empty, stored with GET), or 1 when it waits at a flip that only
  * a vblank releases (every flip written counted). The FFNY harness's _drain_gpu, read at once
  * under the FIFO's and PGRAPH's locks. rec: GET, PUT, CACHE1 empty, FIFO state, PMC pending,
- * PGRAPH pending, as read after the drain.
+ * PGRAPH pending, as read after the drain; PGRAPH FIFO (access), CACHE1 PUSH0, CACHE1 DMA_PUSH.
  */
-int nv2a_lockstep_drain_state(uint32_t rec[6])
+int nv2a_lockstep_drain_state(uint32_t rec[9])
 {
     NV2AState *d = g_nv2a;
     PGRAPHState *pg = &d->pgraph;
@@ -315,6 +315,9 @@ int nv2a_lockstep_drain_state(uint32_t rec[6])
     rec[3] = st;
     rec[4] = d->pmc.pending_interrupts;
     rec[5] = pg->pending_interrupts;
+    rec[6] = pgraph_reg_r(pg, NV_PGRAPH_FIFO);
+    rec[7] = d->pfifo.regs[NV_PFIFO_CACHE1_PUSH0];
+    rec[8] = d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUSH];
     qemu_mutex_unlock(&pg->lock);
     qemu_mutex_unlock(&d->pfifo.lock);
     return ret;

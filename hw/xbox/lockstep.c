@@ -110,6 +110,10 @@ typedef struct XboxLockstepState {
     /* where the controller's time goes (host ns) */
     int64_t t_drain, t_step, t_apu, step_started;
     uint64_t steps;
+    /* the pending step: where it began, the instruction count then; debug exits before it ran */
+    vaddr step_pc;
+    int64_t step_icount;
+    uint64_t spurious;
 } XboxLockstepState;
 
 static XboxLockstepState *lockstep;
@@ -140,7 +144,7 @@ static bool lockstep_in(const vaddr *sites, int n, vaddr pc)
 
 static void lockstep_drain(XboxLockstepState *s)
 {
-    uint32_t rec[6];
+    uint32_t rec[9];
     int64_t start = get_clock_realtime();
     int64_t deadline = start + LOCKSTEP_DRAIN_TIMEOUT_NS;
     int st;
@@ -154,7 +158,11 @@ static void lockstep_drain(XboxLockstepState *s)
         if (!told && get_clock_realtime() > start + 10 * NANOSECONDS_PER_SECOND) {
             told = true;
             warn_report("xbox-lockstep: a drain waits for 10 s: GET %x PUT %x empty %x fifo %x PMC %x "
-                        "PGRAPH %x", rec[0], rec[1], rec[2], rec[3], rec[4], rec[5]);
+                        "PGRAPH %x FIFO access %x PUSH0 %x DMA_PUSH %x, guest at %" VADDR_PRIx
+                        " (step %d from %" VADDR_PRIx ", icount %" PRId64 " then, %" PRId64 " now)",
+                        rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], rec[8],
+                        first_cpu->cc->get_pc(first_cpu), s->stepping, s->step_pc,
+                        s->step_icount, icount_get_raw());
         }
         bql_unlock();               /* the GPU's thread takes it to raise its interrupts */
         g_usleep(100);
@@ -183,6 +191,8 @@ static void lockstep_step(XboxLockstepState *s, CPUState *cpu, LockstepStep kind
     s->stepping = kind;
     s->steps++;
     s->step_started = get_clock_realtime();
+    s->step_pc = cpu->cc->get_pc(cpu);
+    s->step_icount = icount_get_raw();
     cpu_single_step(cpu, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
 }
 
@@ -371,10 +381,22 @@ static bool lockstep_debug(CPUState *cpu)
     XboxLockstepState *s = lockstep;
 
     if (!s || cpu->watchpoint_hit) {
+        if (s && s->stepping != STEP_NONE) {
+            warn_report("xbox-lockstep: a watchpoint stop with the step (kind %d at %" VADDR_PRIx
+                        ") pending", s->stepping, s->step_pc);
+        }
         return false;
     }
     if (s->stepping != STEP_NONE) {         /* the controller's single step is done */
         LockstepStep kind = s->stepping;
+        if (icount_get_raw() == s->step_icount && cpu->cc->get_pc(cpu) == s->step_pc) {
+            /* a debug exit before the step ran (measured: at kicks, at the handler's return,
+             * with no watchpoint hit and no interrupt left): the step is still to come. Taken
+             * for its end, it drained the GPU before D3D's write: at the write that gives the
+             * FIFO its access back, a drain that never ends (the KO lane's hangs). */
+            s->spurious++;
+            return true;
+        }
         s->stepping = STEP_NONE;
         s->t_step += get_clock_realtime() - s->step_started;
         cpu_single_step(cpu, 0);
@@ -846,6 +868,18 @@ static void xbox_lockstep_get_u64(Object *obj, Visitor *v, const char *name, voi
     visit_type_uint64(v, name, &value, errp);
 }
 
+/* A VM stop (the debugger's) drops any single step (the GDB stub's state change): the controller's
+ * pending step is set again when the VM goes on. */
+static void lockstep_vm_change(void *opaque, bool running, RunState state)
+{
+    XboxLockstepState *s = opaque;
+    if (running && s->stepping != STEP_NONE && first_cpu && !first_cpu->singlestep_enabled) {
+        warn_report("xbox-lockstep: the VM stopped with the step (kind %d at %" VADDR_PRIx
+                    ") pending: set again", s->stepping, s->step_pc);
+        cpu_single_step(first_cpu, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
+    }
+}
+
 static void xbox_lockstep_init(Object *obj)
 {
     XboxLockstepState *s = (XboxLockstepState *)obj;
@@ -853,6 +887,7 @@ static void xbox_lockstep_init(Object *obj)
     s->log = g_string_new("");
     lockstep = s;
     tcg_lockstep_debug_hook = lockstep_debug;
+    qemu_add_vm_change_state_handler(lockstep_vm_change, s);
 }
 
 static void xbox_lockstep_class_init(ObjectClass *klass, const void *data)
@@ -889,6 +924,8 @@ static void xbox_lockstep_class_init(ObjectClass *klass, const void *data)
                               (void *)offsetof(XboxLockstepState, kicks));
     object_class_property_add(klass, "drains", "uint64", xbox_lockstep_get_u64, NULL, NULL,
                               (void *)offsetof(XboxLockstepState, drains));
+    object_class_property_add(klass, "spurious-steps", "uint64", xbox_lockstep_get_u64, NULL, NULL,
+                              (void *)offsetof(XboxLockstepState, spurious));
 }
 
 static const TypeInfo xbox_lockstep_info = {
