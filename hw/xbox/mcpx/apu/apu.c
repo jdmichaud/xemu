@@ -21,6 +21,7 @@
 
 #include "apu_int.h"
 #include "qapi/visitor.h"
+#include "qemu/error-report.h"
 
 MCPXAPUState *g_state; // Used via debug handlers
 
@@ -425,6 +426,8 @@ int mcpx_apu_lockstep_render(unsigned add_frames)
     d->debug_stop_unpaused = true;
     d->waits_for_guest = false;
     qemu_cond_signal(&d->cond);
+    int64_t start = get_clock_realtime();
+    bool told = false;
     for (;;) {
         if (d->lockstep_frames == 0) {
             ret = 1;
@@ -433,6 +436,18 @@ int mcpx_apu_lockstep_render(unsigned add_frames)
         if (d->waits_for_guest) {
             ret = 0;
             break;
+        }
+        if (get_clock_realtime() > start + 300 * NANOSECONDS_PER_SECOND) {
+            error_report("mcpx-apu: lockstep frames not rendered within 300 s (%" PRIu64 " left)",
+                         d->lockstep_frames);
+            ret = 1;
+            break;
+        }
+        if (!told && get_clock_realtime() > start + 10 * NANOSECONDS_PER_SECOND) {
+            told = true;
+            warn_report("mcpx-apu: lockstep frames wait for 10 s: %" PRIu64 " left, FECTL %x SECTL %x, "
+                        "voices locked %d, pause %d", d->lockstep_frames, d->regs[NV_PAPU_FECTL],
+                        d->regs[NV_PAPU_SECTL], mcpx_apu_any_voice_locked(d), d->pause_requested);
         }
         qemu_mutex_unlock(&d->lock);
         bql_unlock();

@@ -16,6 +16,7 @@
 #include "exec/icount.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "qemu/error-report.h"
 #include "system/runstate.h"
 #include "system/ioport.h"
@@ -54,7 +55,18 @@ typedef enum { STEP_NONE, STEP_WRITE, STEP_STOP, STEP_PLAIN } LockstepStep;
  * the frame start, DirectSound's spins) get its warps and its frame lending.
  */
 enum { SEQ_APU, SEQ_AUDIO, SEQ_WORKER, SEQ_SETTLE, SEQ_END };
-enum { HOLD_NONE, HOLD_AUDIO, HOLD_WORKER, HOLD_SETTLE };
+enum { HOLD_NONE, HOLD_AUDIO, HOLD_WORKER, HOLD_SETTLE, HOLD_VBLANK };
+
+/*
+ * The fixed clock (clock-base, clock-period, clock-wait): guest time no longer moves at debugger
+ * stops (nowarp-debug, warp=none); at the end of each frame the guest waits for the vblank, as on
+ * the console: the clock goes to base + N periods (N ticks run since clock-base), the main thread
+ * parked as in a hold, the other threads and the interrupts running. Whenever every other thread
+ * waits (the settle stub's wait loop), the clock moves to the next timer deadline, the boundary at
+ * most, and the timers due run; at the boundary the main thread goes back to the frame start. A
+ * frame whose own run already passed the boundary waits for nothing: an overrun, counted and
+ * logged.
+ */
 
 typedef struct XboxLockstepState {
     DeviceState parent_obj;
@@ -89,6 +101,15 @@ typedef struct XboxLockstepState {
     unsigned grant, k_audio, k_worker;
     uint64_t borrowed;
     uint64_t holds_audio, holds_worker, holds_settle, apu_guest_waits, lent, old_nonzero;
+    /* the fixed clock */
+    int64_t clock_base, clock_target;
+    uint64_t period_num, period_den;    /* the period in ns: num / den */
+    uint64_t holds_vblank, overruns, jumps;
+    int64_t overrun_max;
+    char clock_status[64];
+    /* where the controller's time goes (host ns) */
+    int64_t t_drain, t_step, t_apu, step_started;
+    uint64_t steps;
 } XboxLockstepState;
 
 static XboxLockstepState *lockstep;
@@ -120,19 +141,27 @@ static bool lockstep_in(const vaddr *sites, int n, vaddr pc)
 static void lockstep_drain(XboxLockstepState *s)
 {
     uint32_t rec[6];
-    int64_t deadline = get_clock_realtime() + LOCKSTEP_DRAIN_TIMEOUT_NS;
+    int64_t start = get_clock_realtime();
+    int64_t deadline = start + LOCKSTEP_DRAIN_TIMEOUT_NS;
     int st;
 
+    bool told = false;
     while ((st = nv2a_lockstep_drain_state(rec)) < 0) {
         if (get_clock_realtime() > deadline) {
             error_report("xbox-lockstep: the GPU did not finish within 300 s");
             break;
+        }
+        if (!told && get_clock_realtime() > start + 10 * NANOSECONDS_PER_SECOND) {
+            told = true;
+            warn_report("xbox-lockstep: a drain waits for 10 s: GET %x PUT %x empty %x fifo %x PMC %x "
+                        "PGRAPH %x", rec[0], rec[1], rec[2], rec[3], rec[4], rec[5]);
         }
         bql_unlock();               /* the GPU's thread takes it to raise its interrupts */
         g_usleep(100);
         bql_lock();
     }
     s->drains++;
+    s->t_drain += get_clock_realtime() - start;
     if (s->log_enabled) {
         nv2a_lockstep_drain_state(rec);
         g_string_append_printf(s->log, "D %d %x %x %x %x %x %x\n", st, rec[0], rec[1], rec[2],
@@ -152,6 +181,8 @@ static void lockstep_log_stop(XboxLockstepState *s, vaddr pc)
 static void lockstep_step(XboxLockstepState *s, CPUState *cpu, LockstepStep kind)
 {
     s->stepping = kind;
+    s->steps++;
+    s->step_started = get_clock_realtime();
     cpu_single_step(cpu, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
 }
 
@@ -200,7 +231,10 @@ static void lockstep_lend(XboxLockstepState *s, CPUState *cpu)
             s->borrowed++;
             s->lent++;
         }
-        if (!mcpx_apu_lockstep_render(add)) {
+        int64_t t = get_clock_realtime();
+        int done = mcpx_apu_lockstep_render(add);
+        s->t_apu += get_clock_realtime() - t;
+        if (!done) {
             break;
         }
     }
@@ -234,6 +268,8 @@ static bool lockstep_hold_done(XboxLockstepState *s, CPUState *cpu)
         return lockstep_rd(cpu, s->a_done) == s->done0 + s->k;
     case HOLD_WORKER:
         return lockstep_rd(cpu, s->w_done) == s->done0 + s->k;
+    case HOLD_VBLANK:
+        return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->clock_target;
     default:
         return lockstep_rd(cpu, s->quiet_done) != s->done0;
     }
@@ -255,6 +291,8 @@ static void lockstep_hold_finish(XboxLockstepState *s, CPUState *cpu)
         s->holds_audio++;
     } else if (s->hold == HOLD_WORKER) {
         s->holds_worker++;
+    } else if (s->hold == HOLD_VBLANK) {
+        s->holds_vblank++;
     } else {
         s->holds_settle++;
     }
@@ -270,7 +308,10 @@ static bool lockstep_advance(XboxLockstepState *s, CPUState *cpu)
             if (s->grant) {
                 unsigned add = s->apu_granted ? 0 : s->grant;
                 s->apu_granted = true;
-                if (!mcpx_apu_lockstep_render(add)) {
+                int64_t t = get_clock_realtime();
+                int done = mcpx_apu_lockstep_render(add);
+                s->t_apu += get_clock_realtime() - t;
+                if (!done) {
                     s->apu_guest_waits++;   /* its handler runs, the threads settle */
                     lockstep_hold_start(s, cpu, HOLD_SETTLE, s->quiet_waits,
                                         lockstep_rd(cpu, s->quiet_done), 0);
@@ -335,6 +376,7 @@ static bool lockstep_debug(CPUState *cpu)
     if (s->stepping != STEP_NONE) {         /* the controller's single step is done */
         LockstepStep kind = s->stepping;
         s->stepping = STEP_NONE;
+        s->t_step += get_clock_realtime() - s->step_started;
         cpu_single_step(cpu, 0);
         lockstep_warp(s, false);
         if (kind == STEP_WRITE) {
@@ -386,6 +428,10 @@ static bool lockstep_debug(CPUState *cpu)
         if (lockstep_hold_done(s, cpu)) {
             lockstep_hold_finish(s, cpu);   /* its breakpoint cleared: no step off it */
         } else {
+            if (s->hold == HOLD_VBLANK) {   /* every other thread waits: time goes on */
+                icount_lockstep_jump(s->clock_target);
+                s->jumps++;
+            }
             lockstep_step(s, cpu, STEP_PLAIN);
         }
         return true;
@@ -699,6 +745,100 @@ static char *xbox_lockstep_get_audio_stats(Object *obj, Error **errp)
                            s->apu_guest_waits, s->lent, s->borrowed, s->old_nonzero);
 }
 
+/* clock-period "num/den": the vblank period in ns (num / den); clock-base: set (any value) at the
+ * frame start where the fixed clock starts counting (after a restore): its value now */
+static void xbox_lockstep_set_period(Object *obj, const char *value, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    unsigned long long num = 0, den = 0;
+    if (sscanf(value, "%llu/%llu", &num, &den) != 2 || !num || !den || num > UINT32_MAX ||
+        den > UINT32_MAX) {
+        error_setg(errp, "xbox-lockstep: clock-period is \"num/den\" (ns, 32-bit each)");
+        return;
+    }
+    s->period_num = num;
+    s->period_den = den;
+}
+
+static char *xbox_lockstep_get_period(Object *obj, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    return g_strdup_printf("%" PRIu64 "/%" PRIu64, s->period_num, s->period_den);
+}
+
+static void xbox_lockstep_set_base(Object *obj, const char *value, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    if (lockstep_stopped(errp)) {
+        s->clock_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
+}
+
+static char *xbox_lockstep_get_base(Object *obj, Error **errp)
+{
+    return g_strdup_printf("%" PRId64, ((XboxLockstepState *)obj)->clock_base);
+}
+
+/* clock-wait "N" (N ticks run since clock-base), set with the guest stopped at the frame start and
+ * the driver's breakpoint there cleared: the vblank wait starts (clock-status "waiting": the
+ * driver continues to the frame start) or the frame overran its boundary ("overrun <ns>") or is on
+ * it already (""). */
+static void xbox_lockstep_set_wait(Object *obj, const char *value, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    unsigned long long n = 0;
+    if (!lockstep_stopped(errp)) {
+        return;
+    }
+    if (!s->audio || !s->period_den || sscanf(value, "%llu", &n) != 1) {
+        error_setg(errp, "xbox-lockstep: clock-wait needs audio-config, clock-period and \"N\"");
+        return;
+    }
+    s->clock_target = s->clock_base + (int64_t)muldiv64(n, (uint32_t)s->period_num,
+                                                        (uint32_t)s->period_den);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now > s->clock_target) {
+        s->overruns++;
+        s->overrun_max = MAX(s->overrun_max, now - s->clock_target);
+        snprintf(s->clock_status, sizeof(s->clock_status), "overrun %" PRId64, now - s->clock_target);
+        if (s->log_enabled) {
+            g_string_append_printf(s->log, "O %llu %" PRId64 "\n", n, now - s->clock_target);
+        }
+        return;
+    }
+    if (now == s->clock_target) {
+        s->clock_status[0] = 0;
+        return;
+    }
+    s->active = true;
+    s->seq = SEQ_END;
+    s->hold = HOLD_NONE;
+    s->returning = false;
+    lockstep_hold_start(s, first_cpu, HOLD_VBLANK, s->quiet_waits, 0, 0);
+    snprintf(s->clock_status, sizeof(s->clock_status), "waiting");
+}
+
+static char *xbox_lockstep_get_status(Object *obj, Error **errp)
+{
+    return g_strdup(((XboxLockstepState *)obj)->clock_status);
+}
+
+/* clock-stats: vblank waits, clock jumps in them, overruns, the largest overrun (ns) */
+static char *xbox_lockstep_get_clock_stats(Object *obj, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRId64, s->holds_vblank, s->jumps,
+                           s->overruns, s->overrun_max);
+}
+
+/* times: host ns spent in GPU drains, in the controller's single steps, in APU renders; steps */
+static char *xbox_lockstep_get_times(Object *obj, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    return g_strdup_printf("%" PRId64 " %" PRId64 " %" PRId64 " %" PRIu64 " %" PRIu64, s->t_drain,
+                           s->t_step, s->t_apu, s->steps, s->drains);
+}
+
 static void xbox_lockstep_get_u64(Object *obj, Visitor *v, const char *name, void *opaque,
                                   Error **errp)
 {
@@ -738,6 +878,13 @@ static void xbox_lockstep_class_init(ObjectClass *klass, const void *data)
     object_class_property_add_str(klass, "audio-tick", xbox_lockstep_get_audio_tick,
                                   xbox_lockstep_set_audio_tick);
     object_class_property_add_str(klass, "audio-stats", xbox_lockstep_get_audio_stats, NULL);
+    object_class_property_add_str(klass, "clock-period", xbox_lockstep_get_period,
+                                  xbox_lockstep_set_period);
+    object_class_property_add_str(klass, "clock-base", xbox_lockstep_get_base, xbox_lockstep_set_base);
+    object_class_property_add_str(klass, "clock-wait", xbox_lockstep_get_status, xbox_lockstep_set_wait);
+    object_class_property_add_str(klass, "clock-status", xbox_lockstep_get_status, NULL);
+    object_class_property_add_str(klass, "clock-stats", xbox_lockstep_get_clock_stats, NULL);
+    object_class_property_add_str(klass, "times", xbox_lockstep_get_times, NULL);
     object_class_property_add(klass, "kicks", "uint64", xbox_lockstep_get_u64, NULL, NULL,
                               (void *)offsetof(XboxLockstepState, kicks));
     object_class_property_add(klass, "drains", "uint64", xbox_lockstep_get_u64, NULL, NULL,

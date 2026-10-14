@@ -292,6 +292,32 @@ static void icount_timer_cb(void *opaque)
 
 bool icount_nowarp_debug;
 
+bool icount_lockstep_jump(int64_t target_ns)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                                  ~QEMU_TIMER_ATTR_EXTERNAL);
+    int64_t delta = target_ns - now;
+
+    if (delta <= 0) {
+        return true;
+    }
+    if (deadline >= 0 && deadline < delta) {
+        delta = deadline;
+    }
+    if (delta > 0) {
+        seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                           &timers_state.vm_clock_lock);
+        qatomic_set_i64(&timers_state.qemu_icount_bias,
+                        timers_state.qemu_icount_bias + delta);
+        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                             &timers_state.vm_clock_lock);
+    }
+    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= target_ns;
+}
+
 void icount_lockstep_warp(bool run_timers)
 {
     int64_t deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,

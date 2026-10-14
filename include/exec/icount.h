@@ -92,6 +92,12 @@ extern bool (*tcg_lockstep_debug_hook)(CPUState *cpu);
  * with SSTEP_NOTIMER the virtual clock is off and they run when the CPU goes on).
  */
 void icount_lockstep_warp(bool run_timers);
+
+/*
+ * xemu lockstep controller (fixed clock): move the virtual clock towards @target_ns, to the next
+ * timer deadline at most, and run the timers due. Returns true once the clock has reached it.
+ */
+bool icount_lockstep_jump(int64_t target_ns);
 void icount_account_warp_timer(void);
 void icount_notify_exit(void);
 
