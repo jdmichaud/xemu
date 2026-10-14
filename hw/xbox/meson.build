@@ -4,6 +4,7 @@ specific_ss.add(files(
 	# 'chihiro-usb.c',
 	# 'chihiro.c',
 	'eeprom_generation.c',
+	'lockstep.c',
 	'lpc47m157.c',
 	'smbus_adm1032.c',
 	'smbus_cx25871.c',

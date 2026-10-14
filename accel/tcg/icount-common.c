@@ -290,6 +290,8 @@ static void icount_timer_cb(void *opaque)
     icount_warp_rt();
 }
 
+bool icount_nowarp_debug;
+
 void icount_start_warp_timer(void)
 {
     int64_t clock;
@@ -303,6 +305,20 @@ void icount_start_warp_timer(void)
      */
     if (!runstate_is_running()) {
         return;
+    }
+
+    if (qatomic_read(&icount_nowarp_debug)) {
+        /*
+         * xemu lockstep: the run state is still RUNNING when a CPU has stopped at a breakpoint or
+         * after a single step and the main loop has not yet handled the debug request; the CPU is
+         * idle only because the debugger holds it.
+         */
+        CPUState *cpu;
+        CPU_FOREACH(cpu) {
+            if (cpu->stopped) {
+                return;
+            }
+        }
     }
 
     if (replay_mode != REPLAY_MODE_PLAY) {

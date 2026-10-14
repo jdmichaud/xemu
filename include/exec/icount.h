@@ -70,6 +70,14 @@ int64_t icount_round(int64_t count);
 
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);
+
+/*
+ * xemu lockstep (property nowarp-debug of the xbox-lockstep device): a debugger stop does not
+ * move the virtual clock. No warp to the next timer deadline while a CPU is stopped for the
+ * debugger, and the vCPU thread of a stopped VM does not turn the virtual clock back on (its
+ * timers would fire during the stop): guest time then comes from the instructions run.
+ */
+extern bool icount_nowarp_debug;
 void icount_account_warp_timer(void);
 void icount_notify_exit(void);
 

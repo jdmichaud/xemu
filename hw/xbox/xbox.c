@@ -339,6 +339,11 @@ void xbox_init_common(MachineState *machine,
     /* FIXME: Stub the memory controller */
     pci_create_simple(pci_bus, PCI_DEVFN(0, 3), "pci-testdev");
 
+    /* lockstep harness controls (xemu-lockstep) */
+    DeviceState *lockstep = qdev_new("xbox-lockstep");
+    object_property_add_child(OBJECT(machine), "lockstep", OBJECT(lockstep));
+    qdev_realize_and_unref(lockstep, NULL, &error_fatal);
+
     if (pci_bus_out) {
         *pci_bus_out = pci_bus;
     }

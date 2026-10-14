@@ -272,8 +272,11 @@ static void *rr_cpu_thread_fn(void *arg)
             }
             current_cpu = cpu;
 
-            qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
-                              (cpu->singlestep_enabled & SSTEP_NOTIMER) == 0);
+            /* (xemu lockstep, nowarp-debug: not while the VM is stopped, see icount.h) */
+            if (!qatomic_read(&icount_nowarp_debug) || cpu_can_run(cpu)) {
+                qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
+                                  (cpu->singlestep_enabled & SSTEP_NOTIMER) == 0);
+            }
 
             if (cpu_can_run(cpu)) {
                 int r;
