@@ -339,7 +339,7 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
         if (pc == bp->pc) {
             bool match_bp = false;
 
-            if (bp->flags & BP_GDB) {
+            if (bp->flags & (BP_GDB | BP_LOCKSTEP)) {
                 match_bp = true;
             } else if (bp->flags & BP_CPU) {
 #ifdef CONFIG_USER_ONLY

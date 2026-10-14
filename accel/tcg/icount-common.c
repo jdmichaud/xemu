@@ -292,6 +292,27 @@ static void icount_timer_cb(void *opaque)
 
 bool icount_nowarp_debug;
 
+void icount_lockstep_warp(bool run_timers)
+{
+    int64_t deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                                  ~QEMU_TIMER_ATTR_EXTERNAL);
+
+    if (deadline > 0 && !icount_sleep) {
+        seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                           &timers_state.vm_clock_lock);
+        qatomic_set_i64(&timers_state.qemu_icount_bias,
+                        timers_state.qemu_icount_bias + deadline);
+        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                             &timers_state.vm_clock_lock);
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    } else if (deadline == 0) {
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    }
+    if (run_timers) {
+        qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    }
+}
+
 void icount_start_warp_timer(void)
 {
     int64_t clock;

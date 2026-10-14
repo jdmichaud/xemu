@@ -177,6 +177,8 @@ static int rr_cpu_count(void)
  * elsewhere.
  */
 
+bool (*tcg_lockstep_debug_hook)(CPUState *cpu);
+
 static void *rr_cpu_thread_fn(void *arg)
 {
     Notifier force_rcu;
@@ -292,7 +294,9 @@ static void *rr_cpu_thread_fn(void *arg)
                 bql_lock();
 
                 if (r == EXCP_DEBUG) {
-                    cpu_handle_guest_debug(cpu);
+                    if (!(tcg_lockstep_debug_hook && tcg_lockstep_debug_hook(cpu))) {
+                        cpu_handle_guest_debug(cpu);
+                    }
                     break;
                 } else if (r == EXCP_ATOMIC) {
                     bql_unlock();

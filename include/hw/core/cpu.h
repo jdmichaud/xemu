@@ -1156,6 +1156,7 @@ void cpu_single_step(CPUState *cpu, int enabled);
 /* 0x08 currently unused */
 #define BP_GDB                0x10
 #define BP_CPU                0x20
+#define BP_LOCKSTEP           0x100  /* xemu lockstep controller (hw/xbox/lockstep.c) */
 #define BP_ANY                (BP_GDB | BP_CPU)
 #define BP_HIT_SHIFT          6
 #define BP_WATCHPOINT_HIT_READ  (BP_MEM_READ << BP_HIT_SHIFT)

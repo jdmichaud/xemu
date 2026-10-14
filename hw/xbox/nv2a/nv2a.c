@@ -264,6 +264,62 @@ static void nv2a_get_fifo_state(Object *obj, Visitor *v, const char *name, void 
     visit_type_uint64(v, name, &value, errp);
 }
 
+/*
+ * xemu lockstep controller, a drain with the guest frozen (the main lock held): -1 while the GPU
+ * still works, else the state it ended in: 0 done (DMA GET reached PUT, CACHE1 empty), the FIFO
+ * state (as the fifo-state property) when it waits for the guest's interrupt handler (a software
+ * method or a context switch) whose interrupt is pending, and after a software method once the
+ * pusher has marked it done (CACHE1 empty, stored with GET), or 1 when it waits at a flip that only
+ * a vblank releases (every flip written counted). The FFNY harness's _drain_gpu, read at once
+ * under the FIFO's and PGRAPH's locks. rec: GET, PUT, CACHE1 empty, FIFO state, PMC pending,
+ * PGRAPH pending, as read after the drain.
+ */
+int nv2a_lockstep_drain_state(uint32_t rec[6])
+{
+    NV2AState *d = g_nv2a;
+    PGRAPHState *pg = &d->pgraph;
+    int ret = -1;
+
+    qemu_mutex_lock(&d->pfifo.lock);
+    qemu_mutex_lock(&pg->lock);
+    uint32_t get = d->pfifo.regs[NV_PFIFO_CACHE1_DMA_GET];
+    uint32_t put = d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUT];
+    uint32_t empty = d->pfifo.regs[NV_PFIFO_CACHE1_STATUS] & NV_PFIFO_CACHE1_STATUS_LOW_MARK;
+    uint32_t st = (qatomic_read(&pg->waiting_for_flip) ? 1 : 0) |
+                  (qatomic_read(&pg->waiting_for_nop) ? 2 : 0) |
+                  (qatomic_read(&pg->waiting_for_context_switch) ? 4 : 0) |
+                  (get != put ? 8 : 0);
+    uint32_t surface = pgraph_reg_r(pg, NV_PGRAPH_SURFACE);
+    bool busy = get != put || !empty;
+
+    if (st & 6) {
+        uint32_t want = ((st & 2) ? NV_PGRAPH_INTR_ERROR : 0) |
+                        ((st & 4) ? NV_PGRAPH_INTR_CONTEXT_SWITCH : 0);
+        if ((pg->enabled_interrupts & want) &&
+            !(d->pmc.pending_interrupts & NV_PMC_INTR_0_PGRAPH)) {
+            ret = -1;                   /* its interrupt is not raised yet */
+        } else if ((st & 2) && !empty) {
+            ret = -1;                   /* the pusher has not moved GET past the method */
+        } else {
+            ret = st;
+        }
+    } else if (!busy) {
+        ret = 0;
+    } else if ((st & 1) && GET_MASK(surface, NV_PGRAPH_SURFACE_READ_3D) ==
+                           GET_MASK(surface, NV_PGRAPH_SURFACE_WRITE_3D)) {
+        ret = 1;
+    }
+    rec[0] = get;
+    rec[1] = put;
+    rec[2] = empty;
+    rec[3] = st;
+    rec[4] = d->pmc.pending_interrupts;
+    rec[5] = pg->pending_interrupts;
+    qemu_mutex_unlock(&pg->lock);
+    qemu_mutex_unlock(&d->pfifo.lock);
+    return ret;
+}
+
 /* Reading gives the vblanks raised through the property; writing raises one now. */
 static void nv2a_get_vblank(Object *obj, Visitor *v, const char *name, void *opaque,
                             Error **errp)

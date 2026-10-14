@@ -78,6 +78,20 @@ void icount_start_warp_timer(void);
  * timers would fire during the stop): guest time then comes from the instructions run.
  */
 extern bool icount_nowarp_debug;
+
+/*
+ * xemu lockstep controller: called by the vCPU thread, the main lock held, when execution stops
+ * with EXCP_DEBUG; returns true if the stop was the controller's (no VM stop follows).
+ */
+extern bool (*tcg_lockstep_debug_hook)(CPUState *cpu);
+
+/*
+ * xemu lockstep controller (warp=python): what the main loop does when a debugger stop leaves
+ * every CPU idle (icount_start_warp_timer): the virtual clock moves to the next timer deadline;
+ * then, if @run_timers, the timers due run, as after a stop of a continue (after a single step
+ * with SSTEP_NOTIMER the virtual clock is off and they run when the CPU goes on).
+ */
+void icount_lockstep_warp(bool run_timers);
 void icount_account_warp_timer(void);
 void icount_notify_exit(void);
 
