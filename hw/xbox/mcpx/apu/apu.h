@@ -23,5 +23,8 @@
 #define HW_MCPX_APU_H
 
 void mcpx_apu_init(PCIBus *bus, int devfn, MemoryRegion *ram);
+/* xemu lockstep controller (stopped-frames, see apu.c) */
+int mcpx_apu_lockstep_render(unsigned add_frames);
+unsigned mcpx_apu_lockstep_frames(void);
 
 #endif

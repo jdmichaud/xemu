@@ -407,6 +407,54 @@ static void mcpx_apu_set_frames(Object *obj, Visitor *v, const char *name, void 
     qemu_mutex_unlock(&d->lock);
 }
 
+/*
+ * xemu lockstep controller (hw/xbox/lockstep.c), stopped-frames: the vCPU thread holds the guest
+ * frozen (the main lock held) where the harness held it at a debugger stop. Grant add_frames frames
+ * (as the frames property) and let the frame thread run as during a debugger stop, until no
+ * granted frame is left (returns 1) or one waits for the guest (0; waits-for-guest), as the harness
+ * waited; then the frame thread is inert again, as when the guest resumes. Both locks are released
+ * while waiting (the frame thread takes the main lock to raise its interrupts).
+ */
+int mcpx_apu_lockstep_render(unsigned add_frames)
+{
+    MCPXAPUState *d = g_state;
+    int ret;
+
+    qemu_mutex_lock(&d->lock);
+    d->lockstep_frames += add_frames;
+    d->debug_stop_unpaused = true;
+    d->waits_for_guest = false;
+    qemu_cond_signal(&d->cond);
+    for (;;) {
+        if (d->lockstep_frames == 0) {
+            ret = 1;
+            break;
+        }
+        if (d->waits_for_guest) {
+            ret = 0;
+            break;
+        }
+        qemu_mutex_unlock(&d->lock);
+        bql_unlock();
+        g_usleep(100);
+        bql_lock();
+        qemu_mutex_lock(&d->lock);
+    }
+    d->debug_stop_unpaused = false;
+    d->waits_for_guest = false;
+    qemu_mutex_unlock(&d->lock);
+    return ret;
+}
+
+unsigned mcpx_apu_lockstep_frames(void)
+{
+    MCPXAPUState *d = g_state;
+    qemu_mutex_lock(&d->lock);
+    unsigned value = d->lockstep_frames;
+    qemu_mutex_unlock(&d->lock);
+    return value;
+}
+
 /* stopped-frames (lockstep): granted frames render only while the debugger holds the guest, and
  * nothing of the APU's own runs while the guest runs (see mcpx_apu_vm_state_change). */
 static void mcpx_apu_get_stopped_frames(Object *obj, Visitor *v, const char *name,

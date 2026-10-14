@@ -20,6 +20,8 @@
 #include "system/runstate.h"
 #include "system/ioport.h"
 #include "hw/xbox/nv2a/nv2a.h"
+#include "hw/pci/pci.h"
+#include "hw/xbox/mcpx/apu/apu.h"
 
 #define TYPE_XBOX_LOCKSTEP "xbox-lockstep"
 
@@ -37,7 +39,22 @@
  * (nv2a_lockstep_drain_state). warp=python also does what QEMU's main loop did at each of the
  * driver's debugger stops (the breakpoint's and the single step's): icount_lockstep_warp.
  */
-typedef enum { STEP_NONE, STEP_WRITE, STEP_STOP } LockstepStep;
+typedef enum { STEP_NONE, STEP_WRITE, STEP_STOP, STEP_PLAIN } LockstepStep;
+
+/*
+ * The audio part (audio-config, audio-tick): the frame-start sequence of the driver's _run_frame
+ * before the tick runs (tick_audio and the settle after it), and DirectSound's frame lending. At
+ * the frame start the driver clears its breakpoint there, sets audio-tick (the sequence begins in
+ * the setter, the guest stopped) and continues; the sequence goes on in the vCPU thread as the
+ * driver's: the APU's granted frames rendered with the guest stopped (a settle hold when a
+ * frame waits for the guest's handler), the audio thread's passes, the worker's, the settle; each
+ * hold as the driver's _hold (the main thread parked in its stub, the guest run until the hold's
+ * event, then back to the frame start). The sequence ends at the frame start with a debugger stop,
+ * as the driver's last hold did. The driver's stops on the way (each hold's event, its returns to
+ * the frame start, DirectSound's spins) get its warps and its frame lending.
+ */
+enum { SEQ_APU, SEQ_AUDIO, SEQ_WORKER, SEQ_SETTLE, SEQ_END };
+enum { HOLD_NONE, HOLD_AUDIO, HOLD_WORKER, HOLD_SETTLE };
 
 typedef struct XboxLockstepState {
     DeviceState parent_obj;
@@ -49,9 +66,46 @@ typedef struct XboxLockstepState {
     LockstepStep stepping;
     GString *log;
     uint64_t kicks, drains;
+
+    /* audio-config */
+    bool audio;
+    vaddr ftc, quiet_stub, quiet_hold, quiet_done, quiet_old, quiet_waits;
+    vaddr a_grant, a_done, a_sleeps, w_grant, w_done, w_sleeps;
+    vaddr need, need_addr, need_site;
+    uint8_t quiet_code[128], quiet_jmp[8];
+    int quiet_code_len, quiet_jmp_len;
+    int n_spins;
+    vaddr spins[LOCKSTEP_MAX_SITES];
+    int spin_kind[LOCKSTEP_MAX_SITES];
+    unsigned frames_per_tick, audio_hz, worker_hz;
+    char *audio_config;
+    /* the sequence */
+    bool active;
+    int seq, hold;
+    bool returning, apu_granted, settle_after;
+    vaddr event;
+    uint32_t done0, k;
+    uint8_t ftc_bytes[8];
+    unsigned grant, k_audio, k_worker;
+    uint64_t borrowed;
+    uint64_t holds_audio, holds_worker, holds_settle, apu_guest_waits, lent, old_nonzero;
 } XboxLockstepState;
 
 static XboxLockstepState *lockstep;
+
+static uint32_t lockstep_rd(CPUState *cpu, vaddr addr)
+{
+    uint8_t b[4] = { 0 };
+    cpu_memory_rw_debug(cpu, addr, b, 4, false);
+    return ldl_le_p(b);
+}
+
+static void lockstep_wr(CPUState *cpu, vaddr addr, uint32_t value)
+{
+    uint8_t b[4];
+    stl_le_p(b, value);
+    cpu_memory_rw_debug(cpu, addr, b, 4, true);
+}
 
 static bool lockstep_in(const vaddr *sites, int n, vaddr pc)
 {
@@ -86,26 +140,203 @@ static void lockstep_drain(XboxLockstepState *s)
     }
 }
 
+/* log-enable: a stop where the driver had a debugger stop, as its trace read it */
+static void lockstep_log_stop(XboxLockstepState *s, vaddr pc)
+{
+    if (s->log_enabled) {
+        g_string_append_printf(s->log, "S %" VADDR_PRIx " %" PRId64 " %u\n", pc, icount_get_raw(),
+                               cpu_inl(0x8008));
+    }
+}
+
 static void lockstep_step(XboxLockstepState *s, CPUState *cpu, LockstepStep kind)
 {
     s->stepping = kind;
     cpu_single_step(cpu, SSTEP_ENABLE | SSTEP_NOIRQ | SSTEP_NOTIMER);
 }
 
+static void lockstep_warp(XboxLockstepState *s, bool run_timers)
+{
+    if (s->warp_python) {
+        icount_lockstep_warp(run_timers);
+    }
+}
+
+static void lockstep_bp(CPUState *cpu, vaddr addr, bool on)
+{
+    cpu_breakpoint_remove(cpu, addr, BP_LOCKSTEP);
+    if (on) {
+        cpu_breakpoint_insert(cpu, addr, BP_LOCKSTEP, NULL);
+    }
+}
+
+static bool lockstep_spinning(XboxLockstepState *s, CPUState *cpu, uint32_t site)
+{
+    if (site >= (uint32_t)s->n_spins) {
+        return true;
+    }
+    uint32_t v = lockstep_rd(cpu, lockstep_rd(cpu, s->need_addr));
+    return s->spin_kind[site] ? (v & 0x100000) != 0 : v != 0;
+}
+
+/* The driver's _on_stop for DirectSound's spins: frames lent (borrowed from the next ticks' audio)
+ * while the spin's test fails, rendered with the guest frozen, until a frame waits for the guest. */
+static void lockstep_lend(XboxLockstepState *s, CPUState *cpu)
+{
+    if (!s->audio || lockstep_rd(cpu, s->need) != 1) {
+        return;
+    }
+    uint32_t site = lockstep_rd(cpu, s->need_site);
+    unsigned lent = 0;
+    while (lockstep_spinning(s, cpu, site)) {
+        if (lent == 200) {
+            error_report("xbox-lockstep: a DirectSound spin still waits after 200 lent frames");
+            break;
+        }
+        unsigned add = 0;
+        if (mcpx_apu_lockstep_frames() == 0) {
+            add = 1;
+            lent++;
+            s->borrowed++;
+            s->lent++;
+        }
+        if (!mcpx_apu_lockstep_render(add)) {
+            break;
+        }
+    }
+}
+
+/* The driver's _hold, up to the guest's run: the main thread parked in its stub. */
+static void lockstep_hold_start(XboxLockstepState *s, CPUState *cpu, int kind, vaddr event,
+                                uint32_t done0, uint32_t k)
+{
+    uint8_t code[128];
+    cpu_memory_rw_debug(cpu, s->quiet_stub, code, s->quiet_code_len, false);
+    if (memcmp(code, s->quiet_code, s->quiet_code_len)) {
+        cpu_memory_rw_debug(cpu, s->quiet_stub, s->quiet_code, s->quiet_code_len, true);
+    }
+    cpu_memory_rw_debug(cpu, s->ftc, s->ftc_bytes, s->quiet_jmp_len, false);
+    lockstep_wr(cpu, s->quiet_hold, 1);
+    cpu_memory_rw_debug(cpu, s->ftc, s->quiet_jmp, s->quiet_jmp_len, true);
+    lockstep_bp(cpu, s->ftc, false);
+    lockstep_bp(cpu, event, true);
+    s->hold = kind;
+    s->event = event;
+    s->done0 = done0;
+    s->k = k;
+    s->returning = false;
+}
+
+static bool lockstep_hold_done(XboxLockstepState *s, CPUState *cpu)
+{
+    switch (s->hold) {
+    case HOLD_AUDIO:
+        return lockstep_rd(cpu, s->a_done) == s->done0 + s->k;
+    case HOLD_WORKER:
+        return lockstep_rd(cpu, s->w_done) == s->done0 + s->k;
+    default:
+        return lockstep_rd(cpu, s->quiet_done) != s->done0;
+    }
+}
+
+/* The end of the driver's _hold: the main thread goes back to the frame start. */
+static void lockstep_hold_finish(XboxLockstepState *s, CPUState *cpu)
+{
+    lockstep_bp(cpu, s->event, false);
+    cpu_memory_rw_debug(cpu, s->ftc, s->ftc_bytes, s->quiet_jmp_len, true);
+    lockstep_bp(cpu, s->ftc, true);
+    if (lockstep_rd(cpu, s->quiet_old) != 0) {
+        s->old_nonzero++;
+    }
+    lockstep_wr(cpu, s->quiet_old, 0);
+    lockstep_wr(cpu, s->quiet_hold, 0);
+    s->returning = true;
+    if (s->hold == HOLD_AUDIO) {
+        s->holds_audio++;
+    } else if (s->hold == HOLD_WORKER) {
+        s->holds_worker++;
+    } else {
+        s->holds_settle++;
+    }
+}
+
+/* The sequence with the guest frozen at the frame start: true when a hold starts (the guest goes
+ * on), false at its end. */
+static bool lockstep_advance(XboxLockstepState *s, CPUState *cpu)
+{
+    for (;;) {
+        switch (s->seq) {
+        case SEQ_APU:
+            if (s->grant) {
+                unsigned add = s->apu_granted ? 0 : s->grant;
+                s->apu_granted = true;
+                if (!mcpx_apu_lockstep_render(add)) {
+                    s->apu_guest_waits++;   /* its handler runs, the threads settle */
+                    lockstep_hold_start(s, cpu, HOLD_SETTLE, s->quiet_waits,
+                                        lockstep_rd(cpu, s->quiet_done), 0);
+                    return true;
+                }
+            }
+            s->seq = SEQ_AUDIO;
+            continue;
+        case SEQ_AUDIO: {
+            uint32_t done = lockstep_rd(cpu, s->a_done);
+            lockstep_wr(cpu, s->a_grant, s->k_audio);
+            s->seq = SEQ_WORKER;
+            lockstep_hold_start(s, cpu, HOLD_AUDIO, s->a_sleeps, done, s->k_audio);
+            return true;
+        }
+        case SEQ_WORKER: {
+            uint32_t done = lockstep_rd(cpu, s->w_done);
+            s->seq = SEQ_SETTLE;
+            if (done) {
+                lockstep_wr(cpu, s->w_grant, s->k_worker);
+                lockstep_hold_start(s, cpu, HOLD_WORKER, s->w_sleeps, done, s->k_worker);
+                return true;
+            }
+            continue;
+        }
+        case SEQ_SETTLE:
+            s->seq = SEQ_END;
+            if (s->settle_after) {
+                lockstep_hold_start(s, cpu, HOLD_SETTLE, s->quiet_waits,
+                                    lockstep_rd(cpu, s->quiet_done), 0);
+                return true;
+            }
+            continue;
+        default:
+            return false;
+        }
+    }
+}
+
+/* Back at the frame start after a hold: does the sequence end here (no other hold to run)? */
+static bool lockstep_ends(XboxLockstepState *s, CPUState *cpu)
+{
+    switch (s->seq) {
+    case SEQ_END:
+        return true;
+    case SEQ_SETTLE:
+        return !s->settle_after;
+    case SEQ_WORKER:
+        return !lockstep_rd(cpu, s->w_done) && !s->settle_after;
+    default:
+        return false;
+    }
+}
+
 static bool lockstep_debug(CPUState *cpu)
 {
     XboxLockstepState *s = lockstep;
 
-    if (!s || !s->gpu_enabled || cpu->watchpoint_hit) {
+    if (!s || cpu->watchpoint_hit) {
         return false;
     }
     if (s->stepping != STEP_NONE) {         /* the controller's single step is done */
         LockstepStep kind = s->stepping;
         s->stepping = STEP_NONE;
         cpu_single_step(cpu, 0);
-        if (s->warp_python) {
-            icount_lockstep_warp(false);
-        }
+        lockstep_warp(s, false);
         if (kind == STEP_WRITE) {
             lockstep_drain(s);
         }
@@ -115,25 +346,58 @@ static bool lockstep_debug(CPUState *cpu)
         return false;
     }
     vaddr pc = cpu->cc->get_pc(cpu);
-    bool write = lockstep_in(s->writes, s->n_writes, pc);
-    if (!write && !lockstep_in(s->stops, s->n_stops, pc)) {
-        return false;
+    if (s->gpu_enabled) {
+        bool write = lockstep_in(s->writes, s->n_writes, pc);
+        if (write || lockstep_in(s->stops, s->n_stops, pc)) {
+            lockstep_warp(s, true);
+            lockstep_log_stop(s, pc);
+            if (write) {
+                s->kicks++;
+                lockstep_step(s, cpu, STEP_WRITE);
+            } else {
+                lockstep_drain(s);
+                lockstep_step(s, cpu, STEP_STOP);
+            }
+            return true;
+        }
     }
-    if (s->warp_python) {
-        icount_lockstep_warp(true);
+    if (s->active && pc == s->ftc) {
+        if (s->hold != HOLD_NONE) {         /* back from a hold: the driver stopped here */
+            s->hold = HOLD_NONE;
+            if (lockstep_ends(s, cpu)) {
+                s->active = false;          /* its last stop, the debugger's: the driver goes on */
+                lockstep_bp(cpu, s->ftc, false);
+                return false;
+            }
+            lockstep_warp(s, true);
+            lockstep_log_stop(s, pc);
+        }
+        if (!lockstep_advance(s, cpu)) {    /* (only without any hold) */
+            s->active = false;
+            lockstep_bp(cpu, s->ftc, false);
+            return false;
+        }
+        return true;
     }
-    if (s->log_enabled) {
-        g_string_append_printf(s->log, "S %" VADDR_PRIx " %" PRId64 " %u\n", pc, icount_get_raw(),
-                               cpu_inl(0x8008));
+    if (s->hold != HOLD_NONE && !s->returning && pc == s->event) {
+        lockstep_warp(s, true);             /* the driver's stop at the hold's event */
+        lockstep_log_stop(s, pc);
+        lockstep_lend(s, cpu);
+        if (lockstep_hold_done(s, cpu)) {
+            lockstep_hold_finish(s, cpu);   /* its breakpoint cleared: no step off it */
+        } else {
+            lockstep_step(s, cpu, STEP_PLAIN);
+        }
+        return true;
     }
-    if (write) {
-        s->kicks++;
-        lockstep_step(s, cpu, STEP_WRITE);
-    } else {
-        lockstep_drain(s);
-        lockstep_step(s, cpu, STEP_STOP);
+    if (s->audio && lockstep_in(s->spins, s->n_spins, pc)) {
+        lockstep_warp(s, true);             /* the driver's stop at a DirectSound spin */
+        lockstep_log_stop(s, pc);
+        lockstep_lend(s, cpu);
+        lockstep_step(s, cpu, STEP_PLAIN);
+        return true;
     }
-    return true;
+    return false;
 }
 
 static void lockstep_arm(XboxLockstepState *s, bool on)
@@ -142,11 +406,20 @@ static void lockstep_arm(XboxLockstepState *s, bool on)
 
     CPU_FOREACH(cpu) {
         cpu_breakpoint_remove_all(cpu, BP_LOCKSTEP);
-        for (int i = 0; on && i < s->n_writes; i++) {
+        for (int i = 0; s->gpu_enabled && i < s->n_writes; i++) {
             cpu_breakpoint_insert(cpu, s->writes[i], BP_LOCKSTEP, NULL);
         }
-        for (int i = 0; on && i < s->n_stops; i++) {
+        for (int i = 0; s->gpu_enabled && i < s->n_stops; i++) {
             cpu_breakpoint_insert(cpu, s->stops[i], BP_LOCKSTEP, NULL);
+        }
+        for (int i = 0; s->audio && i < s->n_spins; i++) {
+            cpu_breakpoint_insert(cpu, s->spins[i], BP_LOCKSTEP, NULL);
+        }
+        if (s->active && (s->hold == HOLD_NONE || s->returning)) {
+            cpu_breakpoint_insert(cpu, s->ftc, BP_LOCKSTEP, NULL);
+        }
+        if (s->hold != HOLD_NONE && !s->returning) {
+            cpu_breakpoint_insert(cpu, s->event, BP_LOCKSTEP, NULL);
         }
     }
 }
@@ -287,6 +560,145 @@ static char *xbox_lockstep_get_log(Object *obj, Error **errp)
     return out;
 }
 
+static int lockstep_hex(const char *hex, uint8_t *out, int max)
+{
+    int n = strlen(hex) / 2;
+    if (n > max) {
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        char b[3] = { hex[2 * i], hex[2 * i + 1], 0 };
+        out[i] = strtoul(b, NULL, 16);
+    }
+    return n;
+}
+
+/*
+ * audio-config: the driver's addresses and constants, "key=value" words: ftc (its frame start),
+ * quiet_stub, quiet_code (hex), quiet_jmp (hex), quiet_hold, quiet_done, quiet_old, quiet_waits
+ * (its settle stub), a_grant, a_done, a_sleeps (the audio thread's cave), w_grant, w_done,
+ * w_sleeps (the worker's), need, need_addr, need_site (DirectSound's spin stubs' cells), spins
+ * (addr:kind,... in the stubs' order; kind 0: spins while the word is not 0, 1: while bit 20 is
+ * set), frames, audio_hz, worker_hz. Setting it (the VM stopped) arms the spins and clears the
+ * frames borrowed, as the driver's attach does.
+ */
+static void xbox_lockstep_set_audio_config(Object *obj, const char *value, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    if (!lockstep_stopped(errp)) {
+        return;
+    }
+    g_auto(GStrv) words = g_strsplit_set(value, " \t\n", -1);
+    for (int i = 0; words[i]; i++) {
+        char *eq = strchr(words[i], '=');
+        if (!eq) {
+            continue;
+        }
+        *eq = 0;
+        const char *k = words[i], *v = eq + 1;
+        uint64_t n = g_ascii_strtoull(v, NULL, 0);
+        if (!strcmp(k, "ftc")) s->ftc = n;
+        else if (!strcmp(k, "quiet_stub")) s->quiet_stub = n;
+        else if (!strcmp(k, "quiet_code")) s->quiet_code_len = lockstep_hex(v, s->quiet_code, 128);
+        else if (!strcmp(k, "quiet_jmp")) s->quiet_jmp_len = lockstep_hex(v, s->quiet_jmp, 8);
+        else if (!strcmp(k, "quiet_hold")) s->quiet_hold = n;
+        else if (!strcmp(k, "quiet_done")) s->quiet_done = n;
+        else if (!strcmp(k, "quiet_old")) s->quiet_old = n;
+        else if (!strcmp(k, "quiet_waits")) s->quiet_waits = n;
+        else if (!strcmp(k, "a_grant")) s->a_grant = n;
+        else if (!strcmp(k, "a_done")) s->a_done = n;
+        else if (!strcmp(k, "a_sleeps")) s->a_sleeps = n;
+        else if (!strcmp(k, "w_grant")) s->w_grant = n;
+        else if (!strcmp(k, "w_done")) s->w_done = n;
+        else if (!strcmp(k, "w_sleeps")) s->w_sleeps = n;
+        else if (!strcmp(k, "need")) s->need = n;
+        else if (!strcmp(k, "need_addr")) s->need_addr = n;
+        else if (!strcmp(k, "need_site")) s->need_site = n;
+        else if (!strcmp(k, "frames")) s->frames_per_tick = n;
+        else if (!strcmp(k, "audio_hz")) s->audio_hz = n;
+        else if (!strcmp(k, "worker_hz")) s->worker_hz = n;
+        else if (!strcmp(k, "spins")) {
+            g_auto(GStrv) sites = g_strsplit(v, ",", -1);
+            s->n_spins = 0;
+            for (int j = 0; sites[j] && s->n_spins < LOCKSTEP_MAX_SITES; j++) {
+                char *colon = strchr(sites[j], ':');
+                s->spins[s->n_spins] = g_ascii_strtoull(sites[j], NULL, 0);
+                s->spin_kind[s->n_spins++] = colon ? atoi(colon + 1) : 0;
+            }
+        }
+    }
+    if (s->quiet_code_len <= 0 || s->quiet_jmp_len <= 0 || !s->ftc || !s->frames_per_tick) {
+        error_setg(errp, "xbox-lockstep: audio-config is missing values");
+        s->audio = false;
+        return;
+    }
+    g_free(s->audio_config);
+    s->audio_config = g_strdup(value);
+    s->audio = true;
+    s->borrowed = 0;
+    s->active = false;
+    s->hold = HOLD_NONE;
+    lockstep_arm(s, true);
+}
+
+static char *xbox_lockstep_get_audio_config(Object *obj, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    return g_strdup(s->audio_config ? s->audio_config : "");
+}
+
+/* audio-tick "n t0 settle": the frame-start sequence for a frame of n ticks, t0 ticks run before,
+ * settle 1 for the settle after the audio; set with the guest stopped at the frame start (the
+ * driver's breakpoint there cleared), it begins at once and goes on as the guest runs, to end at
+ * the frame start with a debugger stop. */
+static void xbox_lockstep_set_audio_tick(Object *obj, const char *value, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    unsigned n = 0, settle = 0;
+    unsigned long long t0 = 0;
+    if (!lockstep_stopped(errp)) {
+        return;
+    }
+    if (!s->audio || sscanf(value, "%u %llu %u", &n, &t0, &settle) != 3 || !n) {
+        error_setg(errp, "xbox-lockstep: audio-tick needs audio-config and \"n t0 settle\"");
+        return;
+    }
+    unsigned long long t1 = t0 + n;
+    unsigned frames = s->frames_per_tick * n;
+    unsigned grant = frames - MIN(s->borrowed, (uint64_t)frames);
+    s->borrowed -= frames - grant;
+    s->grant = grant;
+    s->k_audio = (s->audio_hz * t1) / 60 - (s->audio_hz * t0) / 60;
+    s->k_worker = (s->worker_hz * t1) / 60 - (s->worker_hz * t0) / 60;
+    s->settle_after = settle;
+    s->seq = SEQ_APU;
+    s->apu_granted = false;
+    s->hold = HOLD_NONE;
+    s->returning = false;
+    s->active = true;
+    /* the guest stopped at the frame start, as the driver began there: the APU's frames and the
+     * first hold's set-up now, before the guest goes on (it then takes its pending interrupts
+     * first, as it did after the driver's continue) */
+    if (!lockstep_advance(s, first_cpu)) {
+        s->active = false;
+    }
+}
+
+static char *xbox_lockstep_get_audio_tick(Object *obj, Error **errp)
+{
+    return g_strdup(((XboxLockstepState *)obj)->active ? "running" : "");
+}
+
+/* audio-stats: holds of the audio thread, of the worker, settles; frames that waited for the
+ * guest's handler; frames lent; frames borrowed now; returns from holds with a priority left */
+static char *xbox_lockstep_get_audio_stats(Object *obj, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                           " %" PRIu64, s->holds_audio, s->holds_worker, s->holds_settle,
+                           s->apu_guest_waits, s->lent, s->borrowed, s->old_nonzero);
+}
+
 static void xbox_lockstep_get_u64(Object *obj, Visitor *v, const char *name, void *opaque,
                                   Error **errp)
 {
@@ -321,6 +733,11 @@ static void xbox_lockstep_class_init(ObjectClass *klass, const void *data)
     object_class_property_add_bool(klass, "log-enable", xbox_lockstep_get_log_enabled,
                                    xbox_lockstep_set_log_enabled);
     object_class_property_add_str(klass, "log", xbox_lockstep_get_log, NULL);
+    object_class_property_add_str(klass, "audio-config", xbox_lockstep_get_audio_config,
+                                  xbox_lockstep_set_audio_config);
+    object_class_property_add_str(klass, "audio-tick", xbox_lockstep_get_audio_tick,
+                                  xbox_lockstep_set_audio_tick);
+    object_class_property_add_str(klass, "audio-stats", xbox_lockstep_get_audio_stats, NULL);
     object_class_property_add(klass, "kicks", "uint64", xbox_lockstep_get_u64, NULL, NULL,
                               (void *)offsetof(XboxLockstepState, kicks));
     object_class_property_add(klass, "drains", "uint64", xbox_lockstep_get_u64, NULL, NULL,
