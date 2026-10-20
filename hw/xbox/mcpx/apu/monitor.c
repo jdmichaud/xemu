@@ -67,11 +67,33 @@ void mcpx_apu_monitor_finalize(MCPXAPUState *d)
     }
 }
 
+/* XEMU_APU_DUMP=PATH: each monitor frame (48 kHz, stereo, 16-bit little-endian) appended to
+ * PATH as it is made, whatever the audio device does with it: the APU's output, for checks. */
+static FILE *apu_dump;
+
+static void monitor_dump(const void *buf, size_t len)
+{
+    static bool opened;
+    if (!opened) {
+        opened = true;
+        const char *path = getenv("XEMU_APU_DUMP");
+        if (path && *path) {
+            apu_dump = fopen(path, "ab");
+        }
+    }
+    if (apu_dump) {
+        fwrite(buf, 1, len, apu_dump);
+        fflush(apu_dump);
+    }
+}
+
 void mcpx_apu_monitor_frame(MCPXAPUState *d)
 {
     if ((d->ep_frame_div + 1) % 8) {
         return;
     }
+
+    monitor_dump(d->monitor.frame_buf, sizeof(d->monitor.frame_buf));
 
     if (d->monitor.stream) {
         float vu = pow(fmax(0.0, fmin(g_config.audio.volume_limit, 1.0)), M_E);
