@@ -94,6 +94,10 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     }
 
     monitor_dump(d->monitor.frame_buf, sizeof(d->monitor.frame_buf));
+    if (mcpx_apu_mixbin_dump) {
+        fputc('O', mcpx_apu_mixbin_dump);
+        fwrite(d->monitor.frame_buf, sizeof(d->monitor.frame_buf), 1, mcpx_apu_mixbin_dump);
+    }
 
     if (d->monitor.stream) {
         float vu = pow(fmax(0.0, fmin(g_config.audio.volume_limit, 1.0)), M_E);

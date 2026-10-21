@@ -247,6 +247,10 @@ static void se_frame(MCPXAPUState *d)
     float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME] = { 0 };
 
     mcpx_apu_vp_frame(d, mixbins);
+    if (mcpx_apu_mixbin_dump) {
+        fputc('M', mcpx_apu_mixbin_dump);
+        fwrite(mixbins, sizeof(mixbins), 1, mcpx_apu_mixbin_dump);
+    }
     mcpx_apu_dsp_frame(d, mixbins);
     mcpx_apu_monitor_frame(d);
 
@@ -472,6 +476,31 @@ unsigned mcpx_apu_lockstep_frames(void)
 
 /* stopped-frames (lockstep): granted frames render only while the debugger holds the guest, and
  * nothing of the APU's own runs while the guest runs (see mcpx_apu_vm_state_change). */
+/* dump-mixbins=PATH (QMP qom-set; "" closes it): from the next frame, each frame's mix bins as the
+ * voice processor leaves them ('M', 32 bins of 32 floats) and each monitor frame ('O', 256 stereo
+ * 16-bit frames) appended to PATH, for checks of a port's set-up and downmix. */
+FILE *mcpx_apu_mixbin_dump;
+
+static void mcpx_apu_set_dump_mixbins(Object *obj, Visitor *v, const char *name,
+                                      void *opaque, Error **errp)
+{
+    MCPXAPUState *d = MCPX_APU_DEVICE(obj);
+    char *path = NULL;
+    if (!visit_type_str(v, name, &path, errp)) {
+        return;
+    }
+    qemu_mutex_lock(&d->lock);
+    if (mcpx_apu_mixbin_dump) {
+        fclose(mcpx_apu_mixbin_dump);
+        mcpx_apu_mixbin_dump = NULL;
+    }
+    if (path && *path) {
+        mcpx_apu_mixbin_dump = fopen(path, "wb");
+    }
+    qemu_mutex_unlock(&d->lock);
+    g_free(path);
+}
+
 static void mcpx_apu_get_stopped_frames(Object *obj, Visitor *v, const char *name,
                                         void *opaque, Error **errp)
 {
@@ -926,6 +955,8 @@ static void mcpx_apu_class_init(ObjectClass *klass, const void *data)
                               mcpx_apu_set_stopped_frames, NULL, NULL);
     object_class_property_add(klass, "waits-for-guest", "bool", mcpx_apu_get_waits_for_guest,
                               NULL, NULL, NULL);
+    object_class_property_add(klass, "dump-mixbins", "str", NULL,
+                              mcpx_apu_set_dump_mixbins, NULL, NULL);
 }
 
 static const TypeInfo mcpx_apu_info = {
