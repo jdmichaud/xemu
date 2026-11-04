@@ -77,8 +77,10 @@ enum { HOLD_NONE, HOLD_AUDIO, HOLD_WORKER, HOLD_SETTLE, HOLD_VBLANK };
  * units: the boundary and a millisecond, the guest's timer resolution), so that the main thread
  * comes back at the boundary even while another thread runs. The holds that end where another
  * thread arrives (the audio request worker's, whose thread a busy worker of a higher priority
- * keeps out) also end where the main thread arrives once let in: their breakpoint at the stub's
- * wait loop. Without preempt-config nothing of this is done.
+ * keeps out) also end where the main thread arrives once let in: a breakpoint at the stub's
+ * `site`, an instruction of its wait loop that it runs only once let in (a breakpoint on the loop
+ * itself stopped the guest at each of its turns while the main thread waited unboosted). Without
+ * preempt-config nothing of this is done.
  */
 
 typedef struct XboxLockstepState {
@@ -122,7 +124,7 @@ typedef struct XboxLockstepState {
     char clock_status[64];
     /* preemption */
     bool preempt;
-    vaddr vdue, boosted;
+    vaddr vdue, boosted, preempt_site;
     char *preempt_config;
     uint64_t preempt_cuts;
     /* where the controller's time goes (host ns) */
@@ -289,7 +291,7 @@ static void lockstep_hold_start(XboxLockstepState *s, CPUState *cpu, int kind, v
         lockstep_wr(cpu, s->vdue + 4, (uint32_t)((uint64_t)due >> 32));
     }
     if (s->preempt && kind == HOLD_WORKER) {
-        lockstep_bp(cpu, s->quiet_waits, true);
+        lockstep_bp(cpu, s->preempt_site, true);
     }
     s->hold = kind;
     s->event = event;
@@ -317,7 +319,7 @@ static void lockstep_hold_finish(XboxLockstepState *s, CPUState *cpu)
 {
     lockstep_bp(cpu, s->event, false);
     if (s->preempt && s->hold == HOLD_WORKER) {
-        lockstep_bp(cpu, s->quiet_waits, false);
+        lockstep_bp(cpu, s->preempt_site, false);
     }
     cpu_memory_rw_debug(cpu, s->ftc, s->ftc_bytes, s->quiet_jmp_len, true);
     lockstep_bp(cpu, s->ftc, true);
@@ -473,15 +475,11 @@ static bool lockstep_debug(CPUState *cpu)
         }
         return true;
     }
-    if (s->preempt && s->hold == HOLD_WORKER && !s->returning && pc == s->quiet_waits) {
-        lockstep_warp(s, true);             /* the main thread in the stub's wait loop */
-        lockstep_log_stop(s, pc);
-        if (lockstep_rd(cpu, s->boosted)) { /* let in by its timer: the hold ends here */
-            s->preempt_cuts++;
-            lockstep_hold_finish(s, cpu);
-        } else {
-            lockstep_step(s, cpu, STEP_PLAIN);
-        }
+    if (s->preempt && s->hold == HOLD_WORKER && !s->returning && pc == s->preempt_site) {
+        lockstep_warp(s, true);             /* the main thread let in, in the stub's wait loop: */
+        lockstep_log_stop(s, pc);           /* the hold ends here */
+        s->preempt_cuts++;
+        lockstep_hold_finish(s, cpu);
         return true;
     }
     if (s->hold != HOLD_NONE && !s->returning && pc == s->event) {
@@ -531,7 +529,7 @@ static void lockstep_arm(XboxLockstepState *s, bool on)
             cpu_breakpoint_insert(cpu, s->event, BP_LOCKSTEP, NULL);
         }
         if (s->preempt && s->hold == HOLD_WORKER && !s->returning) {
-            cpu_breakpoint_insert(cpu, s->quiet_waits, BP_LOCKSTEP, NULL);
+            cpu_breakpoint_insert(cpu, s->preempt_site, BP_LOCKSTEP, NULL);
         }
     }
 }
@@ -889,12 +887,13 @@ static char *xbox_lockstep_get_status(Object *obj, Error **errp)
     return g_strdup(((XboxLockstepState *)obj)->clock_status);
 }
 
-/* preempt-config "vdue=ADDR boosted=ADDR" (guest addresses of the settle stub's cells, see
- * Preemption above), or "" to switch it off; preempt-cuts: the holds the main thread ended so */
+/* preempt-config "vdue=ADDR boosted=ADDR site=ADDR" (guest addresses of the settle stub's cells and
+ * its let-in site, see Preemption above), or "" to switch it off; preempt-cuts: the holds the main
+ * thread ended so */
 static void xbox_lockstep_set_preempt(Object *obj, const char *value, Error **errp)
 {
     XboxLockstepState *s = (XboxLockstepState *)obj;
-    vaddr vdue = 0, boosted = 0;
+    vaddr vdue = 0, boosted = 0, site = 0;
     if (!lockstep_stopped(errp)) {
         return;
     }
@@ -908,14 +907,16 @@ static void xbox_lockstep_set_preempt(Object *obj, const char *value, Error **er
         uint64_t n = g_ascii_strtoull(eq + 1, NULL, 0);
         if (!strcmp(words[i], "vdue")) vdue = n;
         else if (!strcmp(words[i], "boosted")) boosted = n;
+        else if (!strcmp(words[i], "site")) site = n;
     }
-    if (*value && (!vdue || !boosted)) {
-        error_setg(errp, "xbox-lockstep: preempt-config is \"vdue=ADDR boosted=ADDR\" or \"\"");
+    if (*value && (!vdue || !boosted || !site)) {
+        error_setg(errp, "xbox-lockstep: preempt-config is \"vdue=ADDR boosted=ADDR site=ADDR\" or \"\"");
         return;
     }
     s->preempt = *value != 0;
     s->vdue = vdue;
     s->boosted = boosted;
+    s->preempt_site = site;
     g_free(s->preempt_config);
     s->preempt_config = g_strdup(value);
     lockstep_arm(s, true);
