@@ -209,6 +209,14 @@ static void nv2a_raise_vblank(NV2AState *d)
     nv2a_update_irq(d);
 }
 
+void nv2a_lockstep_vblank(void)
+{
+    if (g_nv2a) {
+        g_nv2a->vblanks_raised++;
+        nv2a_raise_vblank(g_nv2a);
+    }
+}
+
 static void nv2a_vga_gfx_update(void *opaque)
 {
     VGACommonState *vga = opaque;

@@ -31,5 +31,7 @@ const uint8_t *nv2a_get_dac_palette(void);
 int nv2a_get_screen_off(void);
 /* xemu lockstep controller: a drain's view of the GPU (see nv2a.c) */
 int nv2a_lockstep_drain_state(uint32_t rec[9]);
+/* xemu lockstep controller: a vblank raised as the harness's "vblank" property raises it */
+void nv2a_lockstep_vblank(void);
 
 #endif

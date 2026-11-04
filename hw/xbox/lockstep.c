@@ -81,6 +81,14 @@ enum { HOLD_NONE, HOLD_AUDIO, HOLD_WORKER, HOLD_SETTLE, HOLD_VBLANK };
  * `site`, an instruction of its wait loop that it runs only once let in (a breakpoint on the loop
  * itself stopped the guest at each of its turns while the main thread waited unboosted). Without
  * preempt-config nothing of this is done.
+ *
+ * The vblanks of a frame's run (clock-vblanks "N", set at the frame start before the guest runs
+ * the frame, N the ticks run once it has; "0" at the next frame start): a timer on the guest's
+ * clock raises the vblank at the frame's boundary (base + N periods) and at each boundary after,
+ * as long as the frame runs, as the console's vblank comes whatever the frame does. A frame that
+ * ends before its boundary gets none from it (its vblank comes at the frame start, as before); a
+ * frame that starts past it (the clock behind after an overrun) gets the boundaries after its
+ * start, not those behind it (raised at once, they made a burst of vblanks at the frame start).
  */
 
 typedef struct XboxLockstepState {
@@ -127,6 +135,11 @@ typedef struct XboxLockstepState {
     vaddr vdue, boosted, preempt_site;
     char *preempt_config;
     uint64_t preempt_cuts;
+    /* vblanks at the boundaries inside a frame's run */
+    QEMUTimer *run_vblank_timer;
+    uint64_t run_vblank_k;              /* the boundary the timer is set to: base + k periods */
+    int64_t run_vblank_at;
+    uint64_t run_vblanks;
     /* where the controller's time goes (host ns) */
     int64_t t_drain, t_step, t_apu, step_started;
     uint64_t steps;
@@ -928,6 +941,60 @@ static char *xbox_lockstep_get_preempt(Object *obj, Error **errp)
     return g_strdup(s->preempt_config ? s->preempt_config : "");
 }
 
+static int64_t lockstep_boundary(XboxLockstepState *s, uint64_t k)
+{
+    return s->clock_base + (int64_t)muldiv64(k, (uint32_t)s->period_num, (uint32_t)s->period_den);
+}
+
+static void lockstep_run_vblank(void *opaque)
+{
+    XboxLockstepState *s = opaque;
+    nv2a_lockstep_vblank();
+    s->run_vblanks++;
+    if (s->log_enabled) {
+        g_string_append_printf(s->log, "V %" PRId64 "\n", s->run_vblank_at);
+    }
+    s->run_vblank_at = lockstep_boundary(s, ++s->run_vblank_k);
+    timer_mod(s->run_vblank_timer, s->run_vblank_at);
+}
+
+/* clock-vblanks "N" or "0" (see the comment on Preemption above), set with the VM stopped */
+static void xbox_lockstep_set_run_vblanks(Object *obj, const char *value, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    unsigned long long n = 0;
+    if (!lockstep_stopped(errp)) {
+        return;
+    }
+    if (!s->period_den || sscanf(value, "%llu", &n) != 1) {
+        error_setg(errp, "xbox-lockstep: clock-vblanks needs clock-period and \"N\"");
+        return;
+    }
+    if (!s->run_vblank_timer) {
+        s->run_vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lockstep_run_vblank, s);
+    }
+    timer_del(s->run_vblank_timer);
+    if (n) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t k = n;
+        if (lockstep_boundary(s, k) <= now) {   /* past it: the first boundary after now */
+            k = muldiv64(now - s->clock_base, (uint32_t)s->period_den, (uint32_t)s->period_num);
+            while (lockstep_boundary(s, k) <= now) {
+                k++;
+            }
+        }
+        s->run_vblank_k = k;
+        s->run_vblank_at = lockstep_boundary(s, k);
+        timer_mod(s->run_vblank_timer, s->run_vblank_at);
+    }
+}
+
+static char *xbox_lockstep_get_run_vblanks(Object *obj, Error **errp)
+{
+    XboxLockstepState *s = (XboxLockstepState *)obj;
+    return g_strdup_printf("%" PRIu64, s->run_vblanks);
+}
+
 /* clock-stats: vblank waits, clock jumps in them, overruns, the largest overrun (ns) */
 static char *xbox_lockstep_get_clock_stats(Object *obj, Error **errp)
 {
@@ -1005,6 +1072,8 @@ static void xbox_lockstep_class_init(ObjectClass *klass, const void *data)
     object_class_property_add_str(klass, "times", xbox_lockstep_get_times, NULL);
     object_class_property_add_str(klass, "preempt-config", xbox_lockstep_get_preempt,
                                   xbox_lockstep_set_preempt);
+    object_class_property_add_str(klass, "clock-vblanks", xbox_lockstep_get_run_vblanks,
+                                  xbox_lockstep_set_run_vblanks);
     object_class_property_add(klass, "preempt-cuts", "uint64", xbox_lockstep_get_u64, NULL, NULL,
                               (void *)offsetof(XboxLockstepState, preempt_cuts));
     object_class_property_add(klass, "kicks", "uint64", xbox_lockstep_get_u64, NULL, NULL,
